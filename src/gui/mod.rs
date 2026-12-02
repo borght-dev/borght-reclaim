@@ -602,7 +602,7 @@ impl App {
             let map = if self.folder_map { "Back to the list" } else { "Folder map" };
             let button = egui::Button::new(RichText::new(map).color(theme::MUTED))
                 .fill(egui::Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, theme::BORDER))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
                 .corner_radius(6.0)
                 .min_size(egui::vec2(0.0, 36.0));
             if ui.add(button).clicked() {
@@ -648,7 +648,7 @@ impl App {
             };
             let button = egui::Button::new(RichText::new(text).monospace().size(13.0).color(color))
                 .fill(fill)
-                .stroke(Stroke::new(1.0, stroke))
+                .stroke(Stroke::new(1.0_f32, stroke))
                 .corner_radius(6.0)
                 .min_size(egui::vec2(0.0, 36.0));
             if ui.add_enabled(may_switch, button).on_hover_text(format!("Show {root}")).clicked()

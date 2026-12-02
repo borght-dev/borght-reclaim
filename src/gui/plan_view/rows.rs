@@ -79,9 +79,10 @@ pub(super) fn worktree_row(
                 }
             },
             |ui| {
-                egui::Frame::new().stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(8.0).show(
-                    ui,
-                    |ui| {
+                egui::Frame::new()
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .corner_radius(8.0)
+                    .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                             let options = [
@@ -94,12 +95,14 @@ pub(super) fn worktree_row(
                                     continue;
                                 }
                                 let (fill, stroke, color) = match (current == pick, pick) {
-                                    (true, Pick::Keep) => {
-                                        (theme::BORDER, Stroke::new(1.0, theme::MUTED), theme::TEXT)
-                                    }
+                                    (true, Pick::Keep) => (
+                                        theme::BORDER,
+                                        Stroke::new(1.0_f32, theme::MUTED),
+                                        theme::TEXT,
+                                    ),
                                     (true, _) => (
                                         theme::MERGED_FILL,
-                                        Stroke::new(1.0, theme::SAFE),
+                                        Stroke::new(1.0_f32, theme::SAFE),
                                         theme::TEXT,
                                     ),
                                     _ => (Color32::TRANSPARENT, Stroke::NONE, theme::MUTED),
@@ -127,8 +130,7 @@ pub(super) fn worktree_row(
                                 }
                             }
                         });
-                    },
-                );
+                    });
             },
         );
     });
@@ -291,7 +293,7 @@ pub(super) fn unsaved_panel(
     editable: bool,
 ) -> (Option<bool>, Response) {
     let panel = egui::Frame::new().fill(theme::CONFIRM_FILL)
-        .stroke(Stroke::new(1.0, theme::BLOCKED)).corner_radius(8.0)
+        .stroke(Stroke::new(1.0_f32, theme::BLOCKED)).corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(details) = &candidate.worktree {
@@ -454,7 +456,7 @@ fn row<R>(
     ui.painter().hline(
         row.response.rect.x_range(),
         row.response.rect.bottom(),
-        Stroke::new(1.0, theme::RAISED),
+        Stroke::new(1.0_f32, theme::RAISED),
     );
     row
 }
@@ -508,7 +510,7 @@ pub(super) fn collapsible_heading(
                         [egui::vec2(-2.0, -4.0), egui::vec2(2.0, 0.0), egui::vec2(-2.0, 4.0)]
                     };
                     let [start, middle, end] = points.map(|point| center + point);
-                    let stroke = Stroke::new(1.5, theme::MUTED);
+                    let stroke = Stroke::new(1.5_f32, theme::MUTED);
                     ui.painter().line_segment([start, middle], stroke);
                     ui.painter().line_segment([middle, end], stroke);
                     let dot = if color == theme::SOFT_TEXT { theme::FAINT } else { theme::BLOCKED };
@@ -555,7 +557,7 @@ fn text_format(font_id: FontId, color: Color32) -> TextFormat {
 
 pub(in crate::gui) fn rule(ui: &mut Ui, color: Color32) {
     let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, color));
+    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0_f32, color));
 }
 
 pub(super) fn cleanup_problem<'a>(folder: &Path, error: &'a str) -> Cow<'a, str> {
@@ -622,7 +624,7 @@ fn styled_button(
 ) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(text_color))
         .fill(fill)
-        .stroke(Stroke::new(1.0, stroke))
+        .stroke(Stroke::new(1.0_f32, stroke))
         .corner_radius(6.0)
         .min_size(egui::vec2(0.0, height))
 }

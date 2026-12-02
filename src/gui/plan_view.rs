@@ -283,7 +283,7 @@ impl PlanView {
                     ui.painter().rect_stroke(
                         rect,
                         8.0,
-                        Stroke::new(1.0, theme::ACCENT),
+                        Stroke::new(1.0_f32, theme::ACCENT),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -726,7 +726,7 @@ fn free_space_arrow(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 14.0), Sense::hover());
     let center = rect.center();
     let tip = center + egui::vec2(6.0, 0.0);
-    let stroke = Stroke::new(1.0, theme::MUTED);
+    let stroke = Stroke::new(1.0_f32, theme::MUTED);
     let painter = ui.painter();
     painter.line_segment([center - egui::vec2(6.0, 0.0), tip], stroke);
     painter.line_segment([tip - egui::vec2(4.0, 4.0), tip], stroke);
