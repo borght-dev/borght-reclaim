@@ -7,8 +7,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::activity::{describe_occupants, ProcessSnapshot};
-use crate::git;
-use crate::plan::{Action, Candidate, Safety, TRASH_MARKER};
+use crate::git::{self, Safekeeping, StatusEntry};
+use crate::plan::{Action, Candidate, Safety, Section, TRASH_MARKER};
 use crate::territory;
 use crate::winfs::{self, WidePath};
 
@@ -91,6 +91,7 @@ impl Cleaner<'_> {
             return self.skip_all(candidate, &refusal);
         }
         match &candidate.action {
+            Action::Unavailable => self.skip_all(candidate, &candidate.reason),
             Action::DeleteTrees | Action::DeleteFiles => {
                 self.each_target(candidate, |path| self.remove(path))
             }
@@ -103,10 +104,24 @@ impl Cleaner<'_> {
                     Err(error) => Outcome::Failed(error.to_string()),
                 }
             }),
-            Action::RemoveWorktree { repository, regenerable, verified_head } => self
+            Action::RemoveWorktree { repository, verified_head, .. } => self
                 .each_target(candidate, |path| {
-                    self.remove_worktree(repository, path, regenerable, verified_head)
+                    self.remove_worktree(repository, path, verified_head, None)
                 }),
+            Action::RemoveWorktreeWithChanges { repository, verified_head } => {
+                let Some(details) = &candidate.worktree else {
+                    return self
+                        .skip_all(candidate, "the confirmed worktree is missing from the plan");
+                };
+                self.each_target(candidate, |path| {
+                    self.remove_worktree(
+                        repository,
+                        path,
+                        verified_head,
+                        Some(&details.status_entries),
+                    )
+                })
+            }
             Action::UninstallGlobalPackage { prefix, package } => {
                 self.each_target(candidate, |_| uninstall_global_package(prefix, package))
             }
@@ -117,11 +132,32 @@ impl Cleaner<'_> {
         if self.progress.cancelled.load(Ordering::Relaxed) {
             return Some("cancelled".to_string());
         }
-        if candidate.safety == Safety::Blocked {
+        let confirm_changes = matches!(candidate.action, Action::RemoveWorktreeWithChanges { .. });
+        if confirm_changes || matches!(candidate.section, Section::NeedsLook(_)) {
+            let is_confirmable = match &candidate.action {
+                Action::RemoveWorktreeWithChanges { .. } => candidate
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|details| !details.status_entries.is_empty()),
+                // A leftover worktree folder without git metadata: nothing to list file by file.
+                Action::DeleteTrees => candidate.safety == Safety::Review,
+                _ => false,
+            };
+            if !is_confirmable
+                || !matches!(candidate.section, Section::NeedsLook(_))
+                || !candidate.ticked
+                || !matches!(candidate.targets.as_slice(), [target]
+                    if candidate.occupancy_root.as_ref() == Some(&target.path))
+            {
+                return Some(format!("blocked: {}", candidate.reason));
+            }
+        } else if candidate.section == Section::InUse || candidate.safety == Safety::Blocked {
             return Some(format!("blocked: {}", candidate.reason));
         }
         let root = candidate.occupancy_root.clone()?;
-        let occupants = self.processes.occupants(&[root]).remove(0);
+        let current_processes = confirm_changes.then(ProcessSnapshot::capture);
+        let processes = current_processes.as_ref().unwrap_or(&self.processes);
+        let occupants = processes.occupants(&[root]).remove(0);
         (!occupants.is_empty())
             .then(|| format!("workspace now in use by {}", describe_occupants(&occupants)))
     }
@@ -233,8 +269,8 @@ impl Cleaner<'_> {
         &self,
         repository: &Path,
         worktree: &Path,
-        _regenerable: &[PathBuf],
         verified_head: &str,
+        accepted: Option<&[StatusEntry]>,
     ) -> Outcome {
         if let Err(refusal) = deletable_within(self.scan_root, worktree) {
             return Outcome::Skipped(refusal);
@@ -246,14 +282,44 @@ impl Cleaner<'_> {
             }
         };
         let state = match git::inspect_worktree(worktree) {
+            Err(error) if accepted.is_some() => {
+                return Outcome::Skipped(format!("could not recheck confirmed files: {error}"));
+            }
             Err(error) => return Outcome::Failed(format!("git could not inspect it: {error}")),
             Ok(state) => state,
         };
-        if let Some(changes) = state.local_changes() {
-            return Outcome::Skipped(format!("no longer removable: {changes}"));
-        }
-        if state.head != verified_head {
-            return Outcome::Skipped("it has new commits since the analysis".to_string());
+        if let Some(accepted) = accepted {
+            if state.head != verified_head {
+                return Outcome::Skipped(format!(
+                    "HEAD in {} moved after you confirmed",
+                    worktree.display()
+                ));
+            }
+            if let Some(path) = changed_status_path(accepted, &state.confirmed_entries()) {
+                return Outcome::Skipped(format!("{} changed after you confirmed", path.display()));
+            }
+            if let Some(path) = &state.opaque_status_path {
+                return Outcome::Skipped(format!(
+                    "{} cannot be checked file by file",
+                    path.display()
+                ));
+            }
+            if let Some(work) = state.submodule_work {
+                return Outcome::Skipped(format!("no longer removable: {work}"));
+            }
+            if state.safekeeping() == Safekeeping::Nowhere {
+                return Outcome::Skipped(format!(
+                    "HEAD in {} is no longer saved elsewhere",
+                    worktree.display()
+                ));
+            }
+        } else {
+            if let Some(changes) = state.blocker() {
+                return Outcome::Skipped(format!("no longer removable: {changes}"));
+            }
+            if state.head != verified_head {
+                return Outcome::Skipped("it has new commits since the analysis".to_string());
+            }
         }
         let contents = match std::fs::read_dir(worktree).and_then(|entries| {
             entries.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<Vec<_>>>()
@@ -283,6 +349,22 @@ impl Cleaner<'_> {
             Err(error) => Outcome::Failed(format!("git worktree remove: {error}")),
         }
     }
+}
+
+/// Both snapshots are sorted by path and change kind in `git::inspect_worktree`.
+fn changed_status_path<'a>(
+    accepted: &'a [StatusEntry],
+    current: &'a [StatusEntry],
+) -> Option<&'a Path> {
+    for (before, after) in accepted.iter().zip(current) {
+        if before != after {
+            return Some(before.path.as_path().min(after.path.as_path()));
+        }
+    }
+    accepted
+        .get(current.len())
+        .or_else(|| current.get(accepted.len()))
+        .map(|entry| entry.path.as_path())
 }
 
 fn uninstall_global_package(prefix: &Path, package: &str) -> Outcome {
@@ -419,6 +501,9 @@ mod tests {
         Candidate {
             kind: Kind::BuildOutput,
             safety: Safety::Safe,
+            section: Section::Ready,
+            ticked: true,
+            worktree: None,
             title: String::new(),
             detail: String::new(),
             reason: String::new(),
@@ -486,6 +571,98 @@ mod tests {
         );
         item.safety = Safety::Review;
         (repository, worktree, item)
+    }
+
+    fn confirmed_dirty_worktree(root: &Path) -> (PathBuf, PathBuf, Candidate) {
+        let (repository, worktree, mut item) = worktree_fixture(root);
+        write(&worktree.join("docs/plan.md"), "draft");
+        let state = git::inspect_worktree(&worktree).unwrap();
+        let status_entries = state.confirmed_entries();
+        item.kind = Kind::Worktree;
+        item.safety = Safety::Blocked;
+        item.section = Section::NeedsLook(crate::plan::Stuck::StrayFiles);
+        item.ticked = true;
+        item.occupancy_root = Some(worktree.clone());
+        item.worktree = Some(crate::plan::WorktreeDetails {
+            branch: state.branch,
+            proof: Some(crate::plan::Proof::InBranch("main".into())),
+            idle_seconds: 7 * 24 * 3600,
+            repository: "repo".into(),
+            folder: "checkout".into(),
+            ignored_local_files: state.ignored_local_files,
+            status_entries,
+        });
+        item.action = Action::RemoveWorktreeWithChanges {
+            repository: repository.clone(),
+            verified_head: state.head,
+        };
+        (repository, worktree, item)
+    }
+
+    #[test]
+    fn dirty_worktree_requires_confirmation_and_unchanged_files() {
+        let root = tempfile::tempdir().unwrap();
+        let (repository, worktree, item) = confirmed_dirty_worktree(root.path());
+        let mut unticked = item.clone();
+        unticked.ticked = false;
+        assert!(matches!(outcomes(root.path(), unticked)[0], Outcome::Skipped(_)));
+        assert!(worktree.join("docs/plan.md").exists());
+        assert_eq!(outcomes(root.path(), item), [Outcome::Removed]);
+        assert!(!worktree.exists());
+        assert!(repository.join("src/readme.md").exists());
+        run_git(&repository, &["rev-parse", "--verify", "feature"]);
+    }
+
+    #[test]
+    fn dirty_worktree_recheck_names_changed_new_vanished_files_and_head() {
+        for (case, expected) in [
+            ("size", r"docs\plan.md"),
+            ("mtime", r"docs\plan.md"),
+            ("new", r"docs\another.md"),
+            ("vanished", r"docs\plan.md"),
+            ("kind", r"docs\plan.md"),
+            ("head", "HEAD in"),
+            ("ignored", r"local\draft.md"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (repository, worktree, item) = confirmed_dirty_worktree(root.path());
+            let plan = worktree.join("docs/plan.md");
+            match case {
+                "size" => {
+                    let modified = fs::metadata(&plan).unwrap().modified().unwrap();
+                    write(&plan, "larger draft");
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&plan)
+                        .unwrap()
+                        .set_modified(modified)
+                        .unwrap();
+                }
+                "mtime" => {
+                    let file = fs::OpenOptions::new().write(true).open(&plan).unwrap();
+                    let modified = file.metadata().unwrap().modified().unwrap();
+                    file.set_modified(modified + std::time::Duration::from_secs(60)).unwrap();
+                }
+                "new" => write(&worktree.join("docs/another.md"), "new"),
+                "vanished" => fs::remove_file(plan).unwrap(),
+                "kind" => run_git(&worktree, &["add", "docs/plan.md"]),
+                "head" => run_git(&worktree, &["commit", "--allow-empty", "-m", "new HEAD"]),
+                "ignored" => {
+                    let exclude = repository.join(".git/info/exclude");
+                    write(&exclude, "local/\n");
+                    write(&worktree.join("local/draft.md"), "ignored after confirmation");
+                }
+                _ => unreachable!(),
+            }
+            let result = outcomes(root.path(), item);
+            assert!(
+                matches!(&result[0], Outcome::Skipped(reason) if reason.contains(expected)),
+                "{case}: {result:?}"
+            );
+            assert!(worktree.join(".git").exists());
+            run_git(&repository, &["worktree", "lock", worktree.to_str().unwrap()]);
+            run_git(&repository, &["worktree", "unlock", worktree.to_str().unwrap()]);
+        }
     }
 
     #[test]

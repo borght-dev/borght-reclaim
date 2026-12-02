@@ -819,6 +819,9 @@ fn manual_candidate(tree: &Tree, node: NodeId) -> Candidate {
     Candidate {
         kind: if is_directory { Kind::StaleFolder } else { Kind::LargeFile },
         safety: Safety::Review,
+        section: crate::plan::Section::Ready,
+        ticked: false,
+        worktree: None,
         title: path.display().to_string(),
         detail: "picked by hand in the tree".to_string(),
         reason: "not checked against any clean-up rule".to_string(),

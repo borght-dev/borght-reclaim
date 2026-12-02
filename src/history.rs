@@ -1,13 +1,45 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
-use serde::Serialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::clean::{CleanReport, TargetResult};
-use crate::plan::Candidate;
+use crate::plan::{Candidate, KeptGroup, Section};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RecentCleanups {
+    pub runs: Vec<Cleanup>,
+    pub total_freed_bytes: u64,
+    pub since_ms: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cleanup {
+    pub started_ms: i64,
+    pub drive: String,
+    pub items: usize,
+    pub freed_bytes: u64,
+    pub skipped: usize,
+    pub failed: usize,
+    pub stopped: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KeptHistory {
+    pub offered: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CleanProblem {
+    pub at_ms: i64,
+    pub path: PathBuf,
+    pub error: String,
+}
 
 #[derive(Clone)]
 pub struct History {
@@ -123,6 +155,172 @@ impl History {
         let id = self.record(root, "clean_started", json!({"candidates": candidates}));
         Run { history: self.clone(), root: root.to_path_buf(), id }
     }
+
+    #[allow(dead_code)] // Called by the decision list.
+    pub fn recent_cleanups(&self, limit: usize) -> rusqlite::Result<RecentCleanups> {
+        let store = self.inner.lock().unwrap();
+        let (since_ms, total_freed_bytes) = store.connection.query_row(
+            "SELECT (SELECT MIN(at_ms) FROM events WHERE kind='clean_started'),
+                    COALESCE(SUM(MAX(0, json_extract(payload, '$.free_bytes_after')
+                                      - json_extract(payload, '$.free_bytes_before'))), 0)
+             FROM events WHERE kind='clean_finished'",
+            [],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+        )?;
+        let mut statement = store.connection.prepare(
+            "WITH recent AS (
+                SELECT id, at_ms, root, payload FROM events WHERE kind='clean_started'
+                ORDER BY at_ms DESC, id DESC LIMIT ?1
+             )
+             SELECT recent.at_ms, recent.root,
+                    COALESCE(json_array_length(recent.payload, '$.candidates'), 0),
+                    MAX(0, COALESCE(json_extract(finish.payload, '$.free_bytes_after')
+                                   - json_extract(finish.payload, '$.free_bytes_before'), 0)),
+                    COUNT(*) FILTER (WHERE json_type(target.payload, '$.outcome.Skipped') IS NOT NULL
+                                     AND json_extract(target.payload, '$.outcome.Skipped') != 'cancelled'),
+                    COUNT(*) FILTER (WHERE json_type(target.payload, '$.outcome.Failed') IS NOT NULL),
+                    COUNT(*) FILTER (WHERE json_extract(target.payload, '$.outcome.Skipped')='cancelled')
+                        + CASE WHEN finish.id IS NULL THEN MAX(0, (
+                            SELECT COUNT(*) FROM json_each(recent.payload, '$.candidates') c,
+                                                 json_each(c.value, '$.targets')
+                          ) - COUNT(target.id)) ELSE 0 END
+             FROM recent
+             LEFT JOIN events finish ON finish.run_id=recent.id AND finish.kind='clean_finished'
+             LEFT JOIN events target ON target.run_id=recent.id AND target.kind='target_finished'
+             GROUP BY recent.id ORDER BY recent.at_ms DESC, recent.id DESC",
+        )?;
+        let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            let root = PathBuf::from(row.get::<_, String>(1)?);
+            let drive = root.components().next().map_or_else(String::new, |component| {
+                component.as_os_str().to_string_lossy().into_owned()
+            });
+            Ok(Cleanup {
+                started_ms: row.get(0)?,
+                drive,
+                items: row.get::<_, i64>(2)? as usize,
+                freed_bytes: row.get::<_, i64>(3)? as u64,
+                skipped: row.get::<_, i64>(4)? as usize,
+                failed: row.get::<_, i64>(5)? as usize,
+                stopped: row.get::<_, i64>(6)? as usize,
+            })
+        })?;
+        Ok(RecentCleanups { runs: rows.collect::<Result<_, _>>()?, total_freed_bytes, since_ms })
+    }
+
+    #[allow(dead_code)] // Called by the decision list.
+    pub fn usually_kept_history(&self) -> rusqlite::Result<BTreeMap<KeptGroup, KeptHistory>> {
+        let store = self.inner.lock().unwrap();
+        let mut runs = store.connection.prepare(
+            "SELECT run.id, run.payload, COALESCE(
+                (SELECT json_extract(request.payload, '$.offered')
+                 FROM events request
+                 WHERE request.kind='clean_requested' AND request.session_id=run.session_id
+                   AND request.root=run.root AND request.id < run.id
+                   AND request.id > COALESCE((
+                       SELECT MAX(prior.id) FROM events prior WHERE prior.kind='clean_started'
+                       AND prior.session_id=run.session_id AND prior.root=run.root AND prior.id < run.id
+                   ), 0)
+                 ORDER BY request.id DESC LIMIT 1),
+                (SELECT json_extract(offer.payload, '$.candidates')
+                 FROM events offer
+                 WHERE offer.kind='plan_offered' AND offer.session_id=run.session_id
+                   AND offer.root=run.root AND offer.id < run.id
+                 ORDER BY offer.id DESC LIMIT 1)
+             ) FROM events run WHERE run.kind='clean_started'",
+        )?;
+        let mut targets = store.connection.prepare(
+            "SELECT json_extract(payload, '$.path') FROM events
+             WHERE run_id=?1 AND kind='target_finished' AND json_extract(payload, '$.outcome')='Removed'",
+        )?;
+        let mut groups = BTreeMap::<KeptGroup, KeptHistory>::new();
+        let rows = runs.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+        })?;
+        for row in rows {
+            let (run, started, offered) = row?;
+            let Some(offered) = offered else { continue };
+            let Ok(offered) = serde_json::from_str::<Vec<Value>>(&offered) else { continue };
+            let Ok(started) = serde_json::from_str::<Value>(&started) else { continue };
+            let Some(chosen) = started["candidates"].as_array() else { continue };
+            let removed: HashSet<String> =
+                targets.query_map([run], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            let selected_targets: HashSet<_> = chosen
+                .iter()
+                .filter_map(|candidate| Some((kept_group(candidate)?, target_paths(candidate)?)))
+                .collect();
+            for candidate in &offered {
+                let Some(group) = kept_group(candidate) else { continue };
+                let counts = groups.entry(group).or_default();
+                counts.offered += 1;
+                let was_removed = target_paths(candidate).is_some_and(|paths| {
+                    !paths.is_empty()
+                        && paths.iter().all(|path| removed.contains(*path))
+                        && selected_targets.contains(&(group, paths))
+                });
+                counts.removed += usize::from(was_removed);
+            }
+        }
+        Ok(groups)
+    }
+
+    #[allow(dead_code)] // Called by the decision list.
+    pub fn last_failed_or_skipped_under(
+        &self,
+        folder: &Path,
+    ) -> rusqlite::Result<Option<CleanProblem>> {
+        let store = self.inner.lock().unwrap();
+        let folder = normalize_history_path(folder);
+        let mut statement = store.connection.prepare(
+            "SELECT at_ms, json_extract(payload, '$.path'),
+                    COALESCE(json_extract(payload, '$.outcome.Failed'),
+                             json_extract(payload, '$.outcome.Skipped')) AS problem
+             FROM events WHERE kind='target_finished' AND problem IS NOT NULL
+                 AND COALESCE(json_extract(payload, '$.outcome.Skipped'), '') != 'cancelled'
+             ORDER BY at_ms DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(CleanProblem {
+                at_ms: row.get(0)?,
+                path: PathBuf::from(row.get::<_, String>(1)?),
+                error: row.get(2)?,
+            })
+        })?;
+        for row in rows {
+            let problem = row?;
+            let target = normalize_history_path(&problem.path);
+            if target.starts_with(&folder) {
+                return Ok(Some(problem));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn normalize_history_path(path: &Path) -> PathBuf {
+    let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(&path))
+}
+
+fn kept_group(candidate: &Value) -> Option<KeptGroup> {
+    if let Some(section) = candidate.get("section") {
+        return match Section::deserialize(section).ok()? {
+            Section::UsuallyKept(group) => Some(group),
+            _ => None,
+        };
+    }
+    let kind = crate::plan::Kind::deserialize(candidate.get("kind")?).ok()?;
+    let safety = crate::plan::Safety::deserialize(candidate.get("safety")?).ok()?;
+    KeptGroup::for_candidate(kind, safety, candidate["reason"].as_str().unwrap_or_default())
+}
+
+fn target_paths(candidate: &Value) -> Option<Vec<&str>> {
+    let mut paths: Vec<_> = candidate["targets"]
+        .as_array()?
+        .iter()
+        .map(|target| target["path"].as_str())
+        .collect::<Option<_>>()?;
+    paths.sort_unstable();
+    Some(paths)
 }
 
 impl Run {
@@ -209,6 +407,9 @@ mod tests {
         Candidate {
             kind: Kind::BuildOutput,
             safety: Safety::Safe,
+            section: crate::plan::Section::Ready,
+            ticked: true,
+            worktree: None,
             title: "build output".into(),
             detail: "test".into(),
             reason: "regenerable".into(),
@@ -219,6 +420,98 @@ mod tests {
             targets: vec![Target { node: 0, path: path.to_path_buf(), frees: 8192 }],
             occupancy_root: None,
         }
+    }
+
+    #[test]
+    fn decision_list_history_uses_clean_requests_and_actual_target_outcomes() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("history.sqlite3");
+        let history = History::open_at(&db, "gui").unwrap();
+        let root = Path::new(r"D:\");
+        assert_eq!(history.recent_cleanups(5).unwrap(), RecentCleanups::default());
+        let mut old = candidate(&root.join("deps"));
+        old.kind = Kind::Dependencies;
+        old.safety = Safety::Review;
+        let mut old = serde_json::to_value(old).unwrap();
+        old.as_object_mut().unwrap().remove("section");
+        let mut kept = candidate(&root.join("large.bin"));
+        kept.kind = Kind::LargeFile;
+        kept.safety = Safety::Review;
+        kept.section = Section::UsuallyKept(KeptGroup::LargeFiles);
+        kept.ticked = false;
+        let lost = candidate(&root.join(r"worktrees\checkout\docs"));
+        let neighbor = candidate(&root.join(r"worktrees\checkout-2"));
+        let cancelled = candidate(&root.join("busy"));
+        let chosen = [&kept, &lost, &neighbor, &cancelled];
+        history.record(root, "plan_offered", json!({"candidates":[&old, &old, &old]}));
+        history.record(root, "selection_changed", json!({"candidate":kept, "selected":true}));
+        history.record(root, "clean_requested", json!({
+            "origin":"plan", "offered":[&old, &kept, &lost, &neighbor, &cancelled], "candidates":chosen
+        }));
+        let run = history
+            .start_clean(root, &[kept.clone(), lost.clone(), neighbor.clone(), cancelled.clone()]);
+        let results: Vec<_> = [
+            (&kept, Outcome::Removed),
+            (&lost, Outcome::Failed("Access denied".into())),
+            (&neighbor, Outcome::Skipped("locked".into())),
+            (&cancelled, Outcome::Skipped("cancelled".into())),
+        ]
+        .into_iter()
+        .map(|(item, outcome)| TargetResult { path: item.targets[0].path.clone(), outcome })
+        .collect();
+        for result in &results {
+            run.target(result);
+        }
+        run.finish(&CleanReport { results, free_bytes_before: 100, free_bytes_after: 300 }, true);
+
+        let other = History::open_at(&db, "cli_clean").unwrap();
+        let other_root = Path::new(r"C:\");
+        let interrupted = other.start_clean(other_root, &[candidate(&other_root.join("pending"))]);
+        let store = history.inner.lock().unwrap();
+        store.connection.execute("UPDATE events SET at_ms = id", []).unwrap();
+        drop(store);
+
+        let recent = history.recent_cleanups(2).unwrap();
+        assert_eq!(recent.since_ms, run.id);
+        assert_eq!(recent.total_freed_bytes, 200);
+        assert_eq!(
+            recent.runs,
+            [
+                Cleanup {
+                    started_ms: interrupted.id.unwrap(),
+                    drive: "C:".into(),
+                    items: 1,
+                    freed_bytes: 0,
+                    skipped: 0,
+                    failed: 0,
+                    stopped: 1
+                },
+                Cleanup {
+                    started_ms: run.id.unwrap(),
+                    drive: "D:".into(),
+                    items: 4,
+                    freed_bytes: 200,
+                    skipped: 1,
+                    failed: 1,
+                    stopped: 1
+                },
+            ]
+        );
+        assert_eq!(history.recent_cleanups(1).unwrap().runs.len(), 1);
+        assert_eq!(
+            history.usually_kept_history().unwrap(),
+            BTreeMap::from([
+                (KeptGroup::YoungDependencies, KeptHistory { offered: 1, removed: 0 }),
+                (KeptGroup::LargeFiles, KeptHistory { offered: 1, removed: 1 }),
+            ])
+        );
+        let failure = history
+            .last_failed_or_skipped_under(Path::new(r"d:\WORKTREES\checkout"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(failure.path, lost.targets[0].path);
+        assert_eq!(failure.error, "Access denied");
+        assert!(failure.at_ms > run.id.unwrap());
     }
 
     #[test]

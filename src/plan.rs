@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -6,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{describe_occupants, AgentSessions, Occupant, ProcessSnapshot};
 use crate::format;
-use crate::git::{self, MergedPullRequests, Safekeeping, WorkspaceLink, WorktreeState};
+use crate::git::{
+    self, Change, MergedPullRequests, Safekeeping, StatusEntry, WorkspaceLink, WorktreeState,
+};
 use crate::scan::{NodeId, Tree, ROOT};
 use crate::territory::{self, Territory};
 
@@ -38,6 +41,7 @@ pub struct Config {
     pub large_file_megabytes: u64,
     pub minimum_candidate_megabytes: u64,
     pub protected_paths: Vec<PathBuf>,
+    pub stop_offering: Vec<KeptGroup>,
 }
 
 impl Default for Config {
@@ -56,6 +60,7 @@ impl Default for Config {
             large_file_megabytes: 256,
             minimum_candidate_megabytes: 10,
             protected_paths: Vec::new(),
+            stop_offering: Vec::new(),
         }
     }
 }
@@ -78,12 +83,51 @@ impl Config {
         serde_json::from_str(&json).map_err(|error| format!("{}: {error}", path.display()))
     }
 
+    #[allow(dead_code)] // Called by the decision list.
+    pub fn stop_offering(group: KeptGroup) -> Result<(), String> {
+        let path = Self::file_path().ok_or("USERPROFILE is missing")?;
+        stop_offering_at(&path, group).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
     fn is_protected(&self, path: &Path) -> bool {
         self.protected_paths.iter().any(|protected| path.starts_with(protected))
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+fn stop_offering_at(path: &Path, group: KeptGroup) -> std::io::Result<()> {
+    static CONFIG_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CONFIG_WRITE.lock().unwrap();
+    let mut object: serde_json::Map<String, serde_json::Value> = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(error),
+    };
+    let groups = object
+        .entry("stop_offering")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| std::io::Error::other("stop_offering must be a JSON array"))?;
+    let value = serde_json::to_value(group)?;
+    if !groups.contains(&value) {
+        groups.push(value);
+        let json = serde_json::to_vec_pretty(&object)?;
+        let pending = path.with_extension(format!("{}.writing", std::process::id()));
+        let result = (|| {
+            let mut file = std::fs::File::create(&pending)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&pending, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&pending);
+        }
+        result?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Kind {
     BuildOutput,
     Dependencies,
@@ -124,7 +168,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Safety {
     /// Regenerable and provably unused: selected by default.
     Safe,
@@ -134,8 +178,89 @@ pub enum Safety {
     Blocked,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptGroup {
+    YoungDependencies,
+    GlobalCliPackages,
+    LargeFiles,
+    StaleFolders,
+    NpmDownloadCache,
+    UnprovenBuildOutput,
+}
+
+impl KeptGroup {
+    pub(crate) fn for_candidate(kind: Kind, safety: Safety, reason: &str) -> Option<Self> {
+        match (kind, safety) {
+            (Kind::Dependencies, Safety::Review) => Some(Self::YoungDependencies),
+            (Kind::GlobalPackage, Safety::Review) => Some(Self::GlobalCliPackages),
+            (Kind::LargeFile, Safety::Review) => Some(Self::LargeFiles),
+            (Kind::StaleFolder, _) => Some(Self::StaleFolders),
+            (Kind::PackageCache, Safety::Review) if reason.contains("re-downloaded on demand") => {
+                Some(Self::NpmDownloadCache)
+            }
+            (Kind::BuildOutput, Safety::Review) if reason.contains("not a git checkout") => {
+                Some(Self::UnprovenBuildOutput)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stuck {
+    HalfRemoved,
+    StrayFiles,
+    UnsavedWork,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    Ready,
+    NeedsLook(Stuck),
+    InUse,
+    UsuallyKept(KeptGroup),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Proof {
+    MergedPullRequest(u64),
+    Pushed,
+    InBranch(String),
+    OwnBranchOnly,
+}
+
+impl From<Safekeeping> for Option<Proof> {
+    fn from(value: Safekeeping) -> Self {
+        match value {
+            Safekeeping::MergedPullRequest(number) => Some(Proof::MergedPullRequest(number)),
+            Safekeeping::Pushed => Some(Proof::Pushed),
+            Safekeeping::OtherLocalBranch(branch) => Some(Proof::InBranch(branch)),
+            Safekeeping::OwnBranchOnly => Some(Proof::OwnBranchOnly),
+            Safekeeping::Nowhere => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorktreeDetails {
+    pub branch: Option<String>,
+    pub proof: Option<Proof>,
+    pub idle_seconds: i64,
+    pub repository: String,
+    pub folder: PathBuf,
+    pub ignored_local_files: Vec<String>,
+    /// Ephemeral confirmation data. A half-removed checkout can have tens of thousands of entries.
+    #[serde(skip)]
+    pub status_entries: Vec<StatusEntry>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub enum Action {
+    Unavailable,
     DeleteTrees,
     DeleteFiles,
     /// Rechecks at delete time that no project hardlinks into the entry any more.
@@ -145,6 +270,11 @@ pub enum Action {
     RemoveWorktree {
         repository: PathBuf,
         regenerable: Vec<PathBuf>,
+        verified_head: String,
+    },
+    /// The accepted entries are stored in the candidate's worktree details.
+    RemoveWorktreeWithChanges {
+        repository: PathBuf,
         verified_head: String,
     },
     UninstallGlobalPackage {
@@ -164,6 +294,10 @@ pub struct Target {
 pub struct Candidate {
     pub kind: Kind,
     pub safety: Safety,
+    pub section: Section,
+    pub ticked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeDetails>,
     pub title: String,
     pub detail: String,
     pub reason: String,
@@ -192,19 +326,46 @@ impl Plan {
 
     /// Sums what the chosen candidates free, counting a target inside another chosen target once.
     pub fn frees_together(&self, tree: &Tree, chosen: impl Fn(usize) -> bool) -> u64 {
-        let targets: Vec<&Target> = self
+        let targets: HashMap<NodeId, u64> = self
             .candidates
             .iter()
             .enumerate()
             .filter(|(index, _)| chosen(*index))
             .flat_map(|(_, candidate)| &candidate.targets)
+            .map(|target| (target.node, target.frees))
             .collect();
-        let chosen_nodes: HashSet<NodeId> = targets.iter().map(|target| target.node).collect();
+        let chosen_nodes: HashSet<NodeId> = targets.keys().copied().collect();
         targets
-            .iter()
-            .filter(|target| !has_ancestor_in(tree, target.node, &chosen_nodes))
-            .map(|target| target.frees)
+            .into_iter()
+            .filter(|(node, _)| !has_ancestor_in(tree, *node, &chosen_nodes))
+            .map(|(_, frees)| frees)
             .sum()
+    }
+
+    /// Keep the underlying candidates available for CLI cleanup and the worktree's build-only choice.
+    #[allow(dead_code)] // Called by the decision list.
+    pub fn folded_into_worktree(&self, tree: &Tree, index: usize) -> Option<usize> {
+        let candidate = &self.candidates[index];
+        if !matches!(candidate.kind, Kind::BuildOutput | Kind::Dependencies) {
+            return None;
+        }
+        self.candidates.iter().position(|worktree| {
+            worktree.kind == Kind::Worktree
+                && worktree.section == Section::Ready
+                && tree.is_inside(candidate.location, worktree.location)
+        })
+    }
+
+    #[allow(dead_code)] // Called by the decision list.
+    pub fn worktree_build_output(&self, tree: &Tree, worktree_index: usize) -> (Vec<usize>, u64) {
+        let indices: Vec<_> = (0..self.candidates.len())
+            .filter(|&index| {
+                self.candidates[index].safety != Safety::Blocked
+                    && self.folded_into_worktree(tree, index) == Some(worktree_index)
+            })
+            .collect();
+        let bytes = self.frees_together(tree, |index| indices.binary_search(&index).is_ok());
+        (indices, bytes)
     }
 }
 
@@ -288,7 +449,10 @@ pub fn build_plan(tree: &Tree, config: &Config, environment: &Environment) -> Pl
     candidates.extend(builder.large_file_candidates(large_files));
 
     let minimum_bytes = config.minimum_candidate_megabytes * BYTES_PER_MEGABYTE;
-    candidates.retain(|candidate| candidate.size.max(candidate.frees) >= minimum_bytes);
+    candidates.retain(|candidate| {
+        candidate.size.max(candidate.frees) >= minimum_bytes
+            && !matches!(candidate.section, Section::UsuallyKept(group) if config.stop_offering.contains(&group))
+    });
     candidates.sort_by_key(|candidate| (candidate.safety, std::cmp::Reverse(candidate.frees)));
     Plan { candidates }
 }
@@ -707,21 +871,32 @@ impl Builder<'_> {
         self.idle_seconds(self.tree.node(node).modified_unix)
     }
 
+    fn active_reason(&self, activity: &WorkspaceActivity) -> Option<String> {
+        if !activity.occupants.is_empty() {
+            let occupants = describe_occupants(&activity.occupants);
+            return Some(format!("workspace in use by {occupants}"));
+        }
+        let idle = self.idle_seconds(activity.last_activity_unix);
+        (idle < self.config.active_within_minutes * SECONDS_PER_MINUTE).then(|| {
+            format!(
+                "workspace active: last {} {} ago",
+                activity.last_activity_kind,
+                format::age(idle)
+            )
+        })
+    }
+
     fn generated_safety(
         &self,
         kind: Kind,
         workspace: &Workspace,
         activity: &WorkspaceActivity,
     ) -> (Safety, String) {
-        if !activity.occupants.is_empty() {
-            let occupants = describe_occupants(&activity.occupants);
-            return (Safety::Blocked, format!("workspace in use by {occupants}"));
+        if let Some(reason) = self.active_reason(activity) {
+            return (Safety::Blocked, reason);
         }
         let idle = self.idle_seconds(activity.last_activity_unix);
         let last = format!("last {} {} ago", activity.last_activity_kind, format::age(idle));
-        if idle < self.config.active_within_minutes * SECONDS_PER_MINUTE {
-            return (Safety::Blocked, format!("workspace active: {last}"));
-        }
         let (threshold, threshold_text) = match kind {
             Kind::Dependencies => (
                 self.config.dependencies_idle_days * SECONDS_PER_DAY,
@@ -757,11 +932,27 @@ impl Builder<'_> {
             .into_iter()
             .map(|(kind, generated)| {
                 let (safety, reason) = self.generated_safety(kind, workspace, activity);
+                let section = if safety == Safety::Blocked {
+                    Section::InUse
+                } else if let Some(group) = KeptGroup::for_candidate(kind, safety, &reason) {
+                    Section::UsuallyKept(group)
+                } else if safety == Safety::Review
+                    && kind == Kind::BuildOutput
+                    && workspace.link.is_none()
+                    && generated.iter().any(|item| item.needs_ignore_proof)
+                {
+                    Section::UsuallyKept(KeptGroup::UnprovenBuildOutput)
+                } else {
+                    Section::Ready
+                };
                 let targets: Vec<Target> =
                     generated.iter().map(|item| self.target(item.node)).collect();
                 Candidate {
                     kind,
                     safety,
+                    section,
+                    ticked: section == Section::Ready,
+                    worktree: None,
                     title: self.display_path(workspace.root),
                     detail: count_by_label(&generated),
                     reason,
@@ -835,7 +1026,7 @@ impl Builder<'_> {
         let no_merges = MergedPullRequests::new();
 
         let long_idle = self.config.worktree_idle_days * SECONDS_PER_DAY;
-        quiet
+        let mut candidates: Vec<_> = quiet
             .par_iter()
             .filter_map(|&(workspace, idle_seconds)| match &workspace.link {
                 Some(WorkspaceLink::LinkedWorktree { repository }) => self
@@ -851,13 +1042,51 @@ impl Builder<'_> {
                 }
                 _ => None,
             })
-            .collect()
+            .collect();
+        candidates.extend(workspaces.iter().zip(activities).filter_map(|(workspace, activity)| {
+            let Some(WorkspaceLink::LinkedWorktree { repository }) = &workspace.link else {
+                return None;
+            };
+            let reason = self.active_reason(activity)?;
+            let node = self.tree.node(workspace.root);
+            let folder = self.display_path(workspace.root);
+            let branch = workspace
+                .git_directory
+                .as_ref()
+                .and_then(|directory| std::fs::read_to_string(directory.join("HEAD")).ok())
+                .and_then(|head| head.trim().strip_prefix("ref: refs/heads/").map(str::to_owned));
+            Some(Candidate {
+                kind: Kind::Worktree,
+                safety: Safety::Blocked,
+                section: Section::InUse,
+                ticked: false,
+                worktree: Some(WorktreeDetails {
+                    branch,
+                    proof: None,
+                    idle_seconds: self.idle_seconds(activity.last_activity_unix),
+                    repository: repository
+                        .file_name()
+                        .unwrap_or(repository.as_os_str())
+                        .to_string_lossy()
+                        .into_owned(),
+                    folder: PathBuf::from(&folder),
+                    ignored_local_files: Vec::new(),
+                    status_entries: Vec::new(),
+                }),
+                title: folder,
+                detail: "linked worktree".to_string(),
+                reason,
+                location: workspace.root,
+                size: node.size,
+                frees: node.frees,
+                action: Action::Unavailable,
+                targets: vec![self.target(workspace.root)],
+                occupancy_root: Some(workspace.path.clone()),
+            })
+        }));
+        candidates
     }
 
-    /// Offered when removing it destroys nothing: no uncommitted or untracked files, and the
-    /// reason says where its commits live on (a merged pull request, a remote, another local
-    /// branch). A worktree whose commits exist only in its own branch waits until it has sat
-    /// idle; one with unsaved files is only listed, as blocked, once it looks forgotten.
     fn linked_worktree_candidate(
         &self,
         workspace: &Workspace,
@@ -866,90 +1095,83 @@ impl Builder<'_> {
         inspected: Result<&WorktreeState, &std::io::Error>,
         merged: &MergedPullRequests,
     ) -> Option<Candidate> {
-        let idle_text = format::age(idle_seconds);
         let is_long_idle = idle_seconds >= self.config.worktree_idle_days * SECONDS_PER_DAY;
-        // An agent between steps leaves no process behind; hours of silence are the only sign
-        // from here that its thread is done with the checkout.
-        let has_settled = idle_seconds >= self.config.build_output_idle_hours * SECONDS_PER_HOUR;
-        let inspected = inspected.map(|state| {
-            let mut state = state.clone();
-            if state.local_changes().is_none() {
-                if let Some(branch) = &state.branch {
-                    state.merged_pull_request =
-                        merged.get(&(branch.clone(), state.head.clone())).copied();
-                }
-            }
-            state
-        });
-        let (safety, reason) = match &inspected {
-            Err(error) if is_long_idle => {
-                (Safety::Blocked, format!("git could not inspect it: {error}"))
-            }
+        let (state, proof, section, ticked, reason) = match inspected {
+            Err(error) if is_long_idle => (
+                None,
+                None,
+                Section::NeedsLook(Stuck::UnsavedWork),
+                false,
+                format!("git could not inspect it: {error}"),
+            ),
             Err(_) => return None,
             Ok(state) => {
-                let proof = match (state.blocker(), state.safekeeping()) {
-                    (Some(blocker), _) if is_long_idle => {
-                        return Some(self.worktree_candidate(
-                            workspace,
-                            repository,
-                            state,
-                            Safety::Blocked,
-                            format!("idle {idle_text}, but {blocker}"),
-                        ));
-                    }
-                    (Some(_), _) => return None,
-                    (None, Safekeeping::MergedPullRequest(number)) => format!(
-                        "PR #{number} merged at this exact commit, nothing uncommitted, idle {idle_text}"
-                    ),
-                    (None, Safekeeping::OtherLocalBranch(other)) if has_settled => format!(
-                        "idle {idle_text}, nothing uncommitted, every commit is also in local branch {other}"
-                    ),
-                    (None, Safekeeping::Pushed) if has_settled => {
-                        format!("idle {idle_text}, nothing uncommitted, everything pushed")
-                    }
-                    (None, Safekeeping::OwnBranchOnly) if is_long_idle => format!(
-                        "idle {idle_text}, nothing uncommitted; its commits exist only in this local branch"
-                    ),
-                    (None, _) => return None,
-                };
-                (Safety::Review, removable_worktree_reason(state, &proof))
+                let proof = state
+                    .branch
+                    .as_ref()
+                    .and_then(|branch| merged.get(&(branch.clone(), state.head.clone())).copied())
+                    .map(Proof::MergedPullRequest)
+                    .or_else(|| state.safekeeping().into());
+                let (section, ticked) =
+                    worktree_offer(state, proof.as_ref(), idle_seconds, self.config)?;
+                let reason = worktree_reason(state, proof.as_ref(), section, idle_seconds);
+                (Some(state), proof, section, ticked, reason)
             }
         };
-        let state = inspected.unwrap_or_default();
-        Some(self.worktree_candidate(workspace, repository, &state, safety, reason))
-    }
-
-    fn worktree_candidate(
-        &self,
-        workspace: &Workspace,
-        repository: &Path,
-        state: &WorktreeState,
-        safety: Safety,
-        reason: String,
-    ) -> Candidate {
-        let (branch, verified_head) = (state.branch.clone(), state.head.clone());
-        let node = self.tree.node(workspace.root);
-        Candidate {
-            kind: Kind::Worktree,
-            safety,
-            title: self.display_path(workspace.root),
-            detail: branch.map_or("detached HEAD".to_string(), |branch| format!("branch {branch}")),
-            reason,
-            location: workspace.root,
-            size: node.size,
-            frees: node.frees,
-            action: Action::RemoveWorktree {
+        let folder = self.display_path(workspace.root);
+        let branch = state.and_then(|state| state.branch.clone());
+        let action = match (section, state, &proof) {
+            (Section::Ready, Some(state), _) => Action::RemoveWorktree {
                 repository: repository.to_path_buf(),
                 regenerable: workspace
                     .generated
                     .iter()
                     .map(|generated| self.tree.path(generated.node))
                     .collect(),
-                verified_head,
+                verified_head: state.head.clone(),
             },
+            (Section::NeedsLook(_), Some(state), Some(_))
+                if state.submodule_work.is_none()
+                    && state.opaque_status_path.is_none()
+                    && !state.status_entries.is_empty() =>
+            {
+                Action::RemoveWorktreeWithChanges {
+                    repository: repository.to_path_buf(),
+                    verified_head: state.head.clone(),
+                }
+            }
+            _ => Action::Unavailable,
+        };
+        let node = self.tree.node(workspace.root);
+        Some(Candidate {
+            kind: Kind::Worktree,
+            safety: if section == Section::Ready { Safety::Review } else { Safety::Blocked },
+            section,
+            ticked,
+            worktree: Some(WorktreeDetails {
+                branch: branch.clone(),
+                proof,
+                idle_seconds,
+                repository: repository
+                    .file_name()
+                    .unwrap_or(repository.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+                folder: PathBuf::from(&folder),
+                ignored_local_files: state
+                    .map_or_else(Vec::new, |state| state.ignored_local_files.clone()),
+                status_entries: state.map_or_else(Vec::new, WorktreeState::confirmed_entries),
+            }),
+            title: folder,
+            detail: branch.map_or("detached HEAD".to_string(), |branch| format!("branch {branch}")),
+            reason,
+            location: workspace.root,
+            size: node.size,
+            frees: node.frees,
+            action,
             targets: vec![self.target(workspace.root)],
             occupancy_root: Some(workspace.path.clone()),
-        }
+        })
     }
 
     /// Top-level folders nothing has touched for months. Folders holding git checkouts other
@@ -1014,6 +1236,9 @@ impl Builder<'_> {
                 Candidate {
                     kind: Kind::StaleFolder,
                     safety,
+                    section: Section::UsuallyKept(KeptGroup::StaleFolders),
+                    ticked: false,
+                    worktree: None,
                     title: self.display_path(folder),
                     detail: format!("{} files", format::count(u64::from(node.file_count))),
                     reason,
@@ -1068,6 +1293,13 @@ impl Builder<'_> {
                 Candidate {
                     kind: Kind::GlobalPackage,
                     safety,
+                    section: if safety == Safety::Blocked {
+                        Section::InUse
+                    } else {
+                        Section::UsuallyKept(KeptGroup::GlobalCliPackages)
+                    },
+                    ticked: false,
+                    worktree: None,
                     title: name.clone(),
                     detail: format!(
                         "global CLI in {}, not updated for {age}",
@@ -1095,9 +1327,13 @@ impl Builder<'_> {
             .iter()
             .map(|generated| self.tree.node(generated.node).file_count)
             .sum();
+        // Without git metadata nothing can be listed file by file; the whole folder goes.
         Candidate {
             kind: Kind::Worktree,
             safety: Safety::Review,
+            section: Section::NeedsLook(Stuck::UnsavedWork),
+            ticked: false,
+            worktree: None,
             title: self.display_path(workspace.root),
             detail: "leftover folder without git metadata".to_string(),
             reason: format!(
@@ -1126,6 +1362,9 @@ impl Builder<'_> {
         let candidate = |entries: Vec<NodeId>, safety, detail: String, reason: &str| Candidate {
             kind: Kind::Scratch,
             safety,
+            section: Section::Ready,
+            ticked: safety == Safety::Safe,
+            worktree: None,
             title: self.display_path(scratch),
             detail,
             reason: reason.to_string(),
@@ -1165,6 +1404,9 @@ impl Builder<'_> {
             candidates.push(Candidate {
                 kind: Kind::PackageCache,
                 safety: Safety::Review,
+                section: Section::UsuallyKept(KeptGroup::NpmDownloadCache),
+                ticked: false,
+                worktree: None,
                 title: self.display_path(downloads),
                 detail: "npm download cache".to_string(),
                 reason: "re-downloaded on demand; the next installs are slower".to_string(),
@@ -1201,6 +1443,9 @@ impl Builder<'_> {
         Some(Candidate {
             kind: Kind::PackageCache,
             safety: Safety::Safe,
+            section: Section::Ready,
+            ticked: true,
+            worktree: None,
             title: self.display_path(npx),
             detail: format!(
                 "{} npx packages unused for {}+ days",
@@ -1245,6 +1490,9 @@ impl Builder<'_> {
         Some(Candidate {
             kind: Kind::PackageCache,
             safety: Safety::Safe,
+            section: Section::Ready,
+            ticked: true,
+            worktree: None,
             title: self.display_path(cache),
             detail: format!("{} bun cache entries no project links to", unlinked.len()),
             reason: "link counts are rechecked per entry right before deleting".to_string(),
@@ -1262,6 +1510,9 @@ impl Builder<'_> {
         (node.frees > 0).then(|| Candidate {
             kind: Kind::RecycleBin,
             safety: Safety::Safe,
+            section: Section::Ready,
+            ticked: true,
+            worktree: None,
             title: self.display_path(bin),
             detail: format!("{} deleted files", format::count(u64::from(node.file_count))),
             reason: "already deleted once".to_string(),
@@ -1279,6 +1530,9 @@ impl Builder<'_> {
         Some(Candidate {
             kind: Kind::Scratch,
             safety: Safety::Safe,
+            section: Section::Ready,
+            ticked: true,
+            worktree: None,
             title: "interrupted clean-up".to_string(),
             detail: format!("{} half-deleted folders", leftovers.len()),
             reason: "a previous run was stopped while deleting these".to_string(),
@@ -1301,6 +1555,9 @@ impl Builder<'_> {
                 Candidate {
                     kind: Kind::LargeFile,
                     safety: Safety::Review,
+                    section: Section::UsuallyKept(KeptGroup::LargeFiles),
+                    ticked: false,
+                    worktree: None,
                     title: self.display_path(file),
                     detail: format!("modified {} ago", format::age(self.age_seconds(file))),
                     reason: "a single large file; only you know whether it is still needed"
@@ -1319,6 +1576,134 @@ impl Builder<'_> {
 
 fn has_unproven(workspace: &Workspace) -> bool {
     workspace.generated.iter().any(|generated| generated.needs_ignore_proof)
+}
+
+fn worktree_offer(
+    state: &WorktreeState,
+    proof: Option<&Proof>,
+    idle_seconds: i64,
+    config: &Config,
+) -> Option<(Section, bool)> {
+    let long_idle = idle_seconds >= config.worktree_idle_days * SECONDS_PER_DAY;
+    if state.local_changes().is_some() || proof.is_none() {
+        let stuck = if proof.is_none()
+            || state.submodule_work.is_some()
+            || state.opaque_status_path.is_some()
+        {
+            Stuck::UnsavedWork
+        } else {
+            stuck_kind(state)
+        };
+        return long_idle.then_some((Section::NeedsLook(stuck), false));
+    }
+    if proof == Some(&Proof::OwnBranchOnly) {
+        return long_idle.then_some((Section::Ready, false));
+    }
+    // A pull request merged at this exact commit means the work is done; no need to wait.
+    if matches!(proof, Some(Proof::MergedPullRequest(_))) {
+        return Some((Section::Ready, true));
+    }
+    (idle_seconds >= config.build_output_idle_hours * SECONDS_PER_HOUR)
+        .then_some((Section::Ready, true))
+}
+
+/// A stray file is one untracked file or folder; several untracked entries are treated as
+/// work, like the plan documents a worktree collects.
+pub(crate) fn stuck_kind(state: &WorktreeState) -> Stuck {
+    let entries = &state.status_entries;
+    if entries.iter().any(|entry| entry.change == Change::Modified) {
+        Stuck::UnsavedWork
+    } else if entries.iter().any(|entry| entry.change == Change::Deleted) {
+        Stuck::HalfRemoved
+    } else if state.untracked_roots.len() <= 1 {
+        Stuck::StrayFiles
+    } else {
+        Stuck::UnsavedWork
+    }
+}
+
+fn worktree_reason(
+    state: &WorktreeState,
+    proof: Option<&Proof>,
+    section: Section,
+    idle_seconds: i64,
+) -> String {
+    let idle = format::age(idle_seconds);
+    if section == Section::Ready {
+        let reason = match proof {
+            Some(Proof::MergedPullRequest(number)) => format!(
+                "PR #{number} merged at this exact commit, nothing uncommitted, idle {idle}"
+            ),
+            Some(Proof::InBranch(other)) => format!(
+                "idle {idle}, nothing uncommitted, every commit is also in local branch {other}"
+            ),
+            Some(Proof::Pushed) => format!("idle {idle}, nothing uncommitted, everything pushed"),
+            Some(Proof::OwnBranchOnly) => format!(
+                "idle {idle}, nothing uncommitted; its commits exist only in this local branch"
+            ),
+            None => unreachable!("a ready worktree has proof"),
+        };
+        return removable_worktree_reason(state, &reason);
+    }
+    let mut changes = Vec::new();
+    for (change, label) in [
+        (Change::Deleted, "missing tracked"),
+        (Change::New, "untracked"),
+        (Change::Modified, "modified tracked"),
+    ] {
+        let mut paths = state.status_entries.iter().filter(|entry| entry.change == change);
+        let Some(first) = paths.next() else { continue };
+        let mut locations = BTreeMap::new();
+        let mut count = 0;
+        for entry in std::iter::once(first).chain(paths) {
+            count += 1;
+            // Name the top-level folders, which say more than the deepest ones.
+            let mut components = entry.path.components();
+            if let (Some(top), Some(_)) = (components.next(), components.next()) {
+                *locations.entry(Path::new(top.as_os_str())).or_insert(0_u64) += 1;
+            }
+        }
+        if count == 1 {
+            changes.push(format!("{label} file {}", first.path.display()));
+        } else {
+            let mut locations: Vec<_> = locations.into_iter().collect();
+            locations.sort_unstable_by_key(|&(path, count)| (std::cmp::Reverse(count), path));
+            let examples = locations
+                .iter()
+                .take(3)
+                .map(|(path, _)| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix =
+                if examples.is_empty() { String::new() } else { format!(" under {examples}") };
+            changes.push(format!("{} {label} files{suffix}", format::count(count)));
+        }
+    }
+    if section == Section::NeedsLook(Stuck::HalfRemoved) && changes.len() == 1 {
+        changes.push("nothing modified or added".to_string());
+    }
+    if let Some(work) = &state.submodule_work {
+        changes.push(work.clone());
+    }
+    if let Some(path) = &state.opaque_status_path {
+        changes.push(format!("{} cannot be checked file by file", path.display()));
+    }
+    let saved = match proof {
+        Some(Proof::MergedPullRequest(number)) => {
+            format!("PR #{number} merged at this exact commit.")
+        }
+        Some(Proof::Pushed) => "HEAD is on a remote branch.".to_string(),
+        Some(Proof::InBranch(branch)) => format!("HEAD is also in local branch {branch}."),
+        Some(Proof::OwnBranchOnly) => {
+            "Its commits are only in its own branch, which stays.".to_string()
+        }
+        None => "HEAD is detached and its commits exist nowhere else.".to_string(),
+    };
+    if changes.is_empty() {
+        saved
+    } else {
+        format!("{}. {saved}", changes.join(", "))
+    }
 }
 
 fn removable_worktree_reason(state: &WorktreeState, proof: &str) -> String {
@@ -1378,6 +1763,67 @@ mod tests {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const HOUR: u64 = 3600;
     const DAY: u64 = 24 * HOUR;
+
+    #[test]
+    fn worktree_sections_and_default_ticks_follow_proof_and_idle_time() {
+        let config = Config::default();
+        let clean = WorktreeState::default();
+        let dirty = WorktreeState { untracked_files: 1, ..WorktreeState::default() };
+        let notes = WorktreeState {
+            untracked_files: 2,
+            untracked_roots: vec![PathBuf::from(r"plans\a.md"), PathBuf::from("tmp-diag")],
+            ..WorktreeState::default()
+        };
+        let six_hours = 6 * SECONDS_PER_HOUR;
+        let seven_days = 7 * SECONDS_PER_DAY;
+        let ready = Some((Section::Ready, true));
+        let stuck = |kind| Some((Section::NeedsLook(kind), false));
+        for (state, proof, idle, expected) in [
+            (&clean, Some(Proof::Pushed), six_hours - 1, None),
+            (&clean, Some(Proof::Pushed), six_hours, ready),
+            (&clean, Some(Proof::MergedPullRequest(23)), 0, ready),
+            (&clean, Some(Proof::MergedPullRequest(23)), six_hours, ready),
+            (&clean, Some(Proof::InBranch("main".into())), six_hours, ready),
+            (&clean, Some(Proof::OwnBranchOnly), seven_days - 1, None),
+            (&clean, Some(Proof::OwnBranchOnly), seven_days, Some((Section::Ready, false))),
+            (&clean, None, seven_days, stuck(Stuck::UnsavedWork)),
+            (&dirty, Some(Proof::Pushed), six_hours, None),
+            (&dirty, Some(Proof::Pushed), seven_days - 1, None),
+            (&dirty, Some(Proof::Pushed), seven_days, stuck(Stuck::StrayFiles)),
+            (&dirty, None, seven_days, stuck(Stuck::UnsavedWork)),
+            (&notes, Some(Proof::Pushed), seven_days, stuck(Stuck::UnsavedWork)),
+        ] {
+            assert_eq!(
+                worktree_offer(state, proof.as_ref(), idle, &config),
+                expected,
+                "{state:?} {proof:?} {idle}"
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_offers_preserves_the_rest_of_the_config() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".reclaim.json");
+        let original = serde_json::json!({"root": "D:\\", "future_key": {"value": true}});
+        fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        stop_offering_at(&path, KeptGroup::NpmDownloadCache).unwrap();
+        stop_offering_at(&path, KeptGroup::YoungDependencies).unwrap();
+        stop_offering_at(&path, KeptGroup::NpmDownloadCache).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "root": "D:\\", "future_key": {"value": true},
+                "stop_offering": ["npm_download_cache", "young_dependencies"],
+            })
+        );
+        let config: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            config.stop_offering,
+            [KeptGroup::NpmDownloadCache, KeptGroup::YoungDependencies]
+        );
+    }
 
     fn write(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1538,7 +1984,10 @@ mod tests {
 
         let plan = plan(root.path());
 
-        assert_eq!(only(&plan, Kind::BuildOutput).safety, Safety::Review);
+        let output = only(&plan, Kind::BuildOutput);
+        assert_eq!(output.safety, Safety::Review);
+        assert_eq!(output.section, Section::Ready);
+        assert!(output.ticked);
     }
 
     #[test]
@@ -1557,6 +2006,8 @@ mod tests {
 
         let build_output = only(&plan, Kind::BuildOutput);
         assert_eq!(build_output.safety, Safety::Blocked);
+        assert_eq!(build_output.section, Section::InUse);
+        assert!(!build_output.ticked);
         assert!(build_output.reason.contains("dotnet.exe"), "{}", build_output.reason);
     }
 
@@ -1668,11 +2119,29 @@ mod tests {
         write(&project.join("node_modules/left-pad/index.js"));
         set_age(root.path(), 200 * DAY);
         let tree = scan(root.path(), &ScanProgress::default()).unwrap();
-        let plan = plan(root.path());
+        let mut plan = plan(root.path());
 
         let everything = plan.frees_together(&tree, |_| true);
 
         assert_eq!(everything, tree.node(ROOT).frees);
         assert!(plan.candidates.len() >= 2);
+
+        let worktree = plan
+            .candidates
+            .iter()
+            .position(|candidate| candidate.kind == Kind::StaleFolder)
+            .unwrap();
+        let dependencies = plan
+            .candidates
+            .iter()
+            .position(|candidate| candidate.kind == Kind::Dependencies)
+            .unwrap();
+        plan.candidates[worktree].kind = Kind::Worktree;
+        plan.candidates[worktree].section = Section::Ready;
+        assert_eq!(plan.folded_into_worktree(&tree, dependencies), Some(worktree));
+        assert_eq!(
+            plan.worktree_build_output(&tree, worktree),
+            (vec![dependencies], plan.candidates[dependencies].frees)
+        );
     }
 }

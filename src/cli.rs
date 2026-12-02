@@ -348,6 +348,10 @@ fn clean_command(root: &Path, config: &Config, arguments: &Arguments) -> Result<
 }
 
 fn is_chosen_for_bulk_clean(candidate: &Candidate, include_review: bool) -> bool {
+    if matches!(candidate.section, crate::plan::Section::NeedsLook(_) | crate::plan::Section::InUse)
+    {
+        return false;
+    }
     let bulk_reviewable =
         matches!(candidate.kind, Kind::BuildOutput | Kind::Dependencies | Kind::PackageCache);
     match candidate.safety {

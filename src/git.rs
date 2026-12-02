@@ -1,4 +1,6 @@
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -114,7 +116,12 @@ pub struct WorktreeState {
     pub merged_pull_request: Option<u64>,
     pub uncommitted_changes: usize,
     pub untracked_files: usize,
-    pub unpushed_commits: Option<usize>,
+    pub status_entries: Vec<StatusEntry>,
+    pub ignored_status_entries: Vec<StatusEntry>,
+    pub opaque_status_path: Option<PathBuf>,
+    /// The untracked files as `git status` shows them by default, a folder holding only
+    /// untracked files as one entry. Filled when untracked files are the only change.
+    pub untracked_roots: Vec<PathBuf>,
     pub exists_on_remote: bool,
     /// Another local branch that already contains this worktree's commit.
     pub containing_local_branch: Option<String>,
@@ -122,6 +129,29 @@ pub struct WorktreeState {
     /// Submodule repositories live inside the worktree's git directory and go with it.
     pub has_submodules: bool,
     pub submodule_work: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    Modified,
+    New,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub path: PathBuf,
+    pub change: Change,
+    pub file: Option<FileStamp>,
+    pub ignored: bool,
+    index_status: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size: u64,
+    /// Windows file time, in 100 ns units.
+    pub modified: u64,
 }
 
 /// Where a worktree's commits remain once the worktree itself is removed.
@@ -137,11 +167,18 @@ pub enum Safekeeping {
 }
 
 impl WorktreeState {
+    pub fn confirmed_entries(&self) -> Vec<StatusEntry> {
+        let mut entries = self.status_entries.clone();
+        entries.extend_from_slice(&self.ignored_status_entries);
+        entries.sort_unstable_by(|a, b| (&a.path, a.change).cmp(&(&b.path, b.change)));
+        entries
+    }
+
     pub fn safekeeping(&self) -> Safekeeping {
         if let Some(number) = self.merged_pull_request {
             return Safekeeping::MergedPullRequest(number);
         }
-        if self.unpushed_commits == Some(0) || self.exists_on_remote {
+        if self.exists_on_remote {
             return Safekeeping::Pushed;
         }
         match (&self.containing_local_branch, &self.branch) {
@@ -279,62 +316,151 @@ pub fn inspect_worktree(worktree: &Path) -> io::Result<WorktreeState> {
                 "status",
                 "--porcelain=v2",
                 "--branch",
-                "--untracked-files=normal",
+                "--no-ahead-behind",
+                "--untracked-files=all",
                 "--ignore-submodules=none",
+                "-z",
             ])
             .output()?,
     )?;
     let mut state = parse_status(&status);
+    state.opaque_status_path = stamp_status_files(worktree, &mut state.status_entries)?;
+    let only_untracked = !state.status_entries.is_empty()
+        && state.status_entries.iter().all(|entry| entry.change == Change::New);
+    if only_untracked {
+        state.untracked_roots = untracked_roots(worktree)?;
+    }
     let submodules = Submodules::of(worktree)?;
     state.has_submodules = submodules.exist();
     state.submodule_work = submodules.unsaved_work(worktree)?;
-    if state.unpushed_commits.is_none() {
-        let remote_branches = succeeded(
-            git(worktree)
-                .args(["for-each-ref", "--count=1", "--contains", "HEAD", "refs/remotes"])
-                .output()?,
-        )?;
-        state.exists_on_remote = !remote_branches.trim().is_empty();
-    }
-    if state.safekeeping() != Safekeeping::Pushed {
-        let containing = succeeded(
-            git(worktree)
-                .args([
-                    "for-each-ref",
-                    "--format=%(refname:short)",
-                    "--contains",
-                    "HEAD",
-                    "refs/heads",
-                ])
-                .output()?,
-        )?;
-        state.containing_local_branch = containing
-            .lines()
-            .find(|&branch| Some(branch) != state.branch.as_deref())
-            .map(str::to_string);
-    }
+    let containing = succeeded(
+        git(worktree)
+            .args([
+                "for-each-ref",
+                "--format=%(refname)",
+                "--contains",
+                "HEAD",
+                "refs/heads",
+                "refs/remotes",
+            ])
+            .output()?,
+    )?;
+    state.exists_on_remote =
+        containing.lines().any(|reference| reference.starts_with("refs/remotes/"));
+    state.containing_local_branch = containing
+        .lines()
+        .filter_map(|reference| reference.strip_prefix("refs/heads/"))
+        .find(|&branch| Some(branch) != state.branch.as_deref())
+        .map(str::to_string);
     state.ignored_local_files = ignored_local_files(worktree)?;
+    let dirty = !state.status_entries.is_empty();
+    if dirty && !state.ignored_local_files.is_empty() {
+        append_ignored_entries(&mut state.ignored_status_entries, worktree, "")?;
+    }
     for checkout in &submodules.checkouts {
-        let inside = ignored_local_files(&worktree.join(checkout))?;
+        let submodule = worktree.join(checkout);
+        let inside = ignored_local_files(&submodule)?;
+        if dirty && !inside.is_empty() {
+            append_ignored_entries(
+                &mut state.ignored_status_entries,
+                &submodule,
+                &format!("{checkout}/"),
+            )?;
+        }
         state.ignored_local_files.extend(inside.iter().map(|path| format!("{checkout}/{path}")));
     }
+    let opaque = stamp_status_files(worktree, &mut state.ignored_status_entries)?;
+    state.opaque_status_path = state.opaque_status_path.or(opaque);
     Ok(state)
 }
 
-fn ignored_local_files(repository: &Path) -> io::Result<Vec<String>> {
-    let ignored = succeeded(
-        git(repository)
-            .args(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"])
+fn untracked_roots(worktree: &Path) -> io::Result<Vec<PathBuf>> {
+    let status = succeeded(
+        git(worktree)
+            .args([
+                "status",
+                "--porcelain=v2",
+                "--untracked-files=normal",
+                "--ignore-submodules=all",
+                "-z",
+            ])
             .output()?,
     )?;
-    Ok(ignored.lines().filter(|path| !is_disposable(path)).map(str::to_string).collect())
+    Ok(status
+        .split('\0')
+        .filter_map(|record| record.strip_prefix("? "))
+        .map(|path| PathBuf::from(path.replace('/', "\\")))
+        .collect())
+}
+
+fn append_ignored_entries(
+    entries: &mut Vec<StatusEntry>,
+    directory: &Path,
+    prefix: &str,
+) -> io::Result<()> {
+    for path in ignored_paths(directory, false)? {
+        let mut entry = status_entry(&format!("{prefix}{path}"), Change::New);
+        entry.ignored = true;
+        entries.push(entry);
+    }
+    Ok(())
+}
+
+fn stamp_status_files(worktree: &Path, entries: &mut [StatusEntry]) -> io::Result<Option<PathBuf>> {
+    let mut opaque = None;
+    let root = crate::winfs::WidePath::new(worktree);
+    for entry in entries {
+        let relative: Vec<_> = entry.path.as_os_str().encode_wide().collect();
+        let path = root.join(&relative).to_verbatim_path();
+        match std::fs::symlink_metadata(&path) {
+            // A tracked file or gitlink can be gone while an ordinary directory occupies
+            // its old path. Git reports the files in that directory separately.
+            Ok(metadata)
+                if metadata.is_dir()
+                    && entry.change == Change::Deleted
+                    && !path.join(".git").exists() => {}
+            Ok(metadata) if metadata.is_dir() => {
+                opaque.get_or_insert_with(|| entry.path.clone());
+            }
+            Ok(metadata) => {
+                entry.file =
+                    Some(FileStamp { size: metadata.len(), modified: metadata.last_write_time() });
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && entry.change != Change::New => {}
+            Err(error) => {
+                return Err(io::Error::other(format!("{}: {error}", entry.path.display())))
+            }
+        }
+    }
+    Ok(opaque)
+}
+
+fn ignored_local_files(repository: &Path) -> io::Result<Vec<String>> {
+    ignored_paths(repository, true)
+}
+
+fn ignored_paths(repository: &Path, collapse_directories: bool) -> io::Result<Vec<String>> {
+    let mut command = git(repository);
+    command.args(["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
+    if collapse_directories {
+        command.arg("--directory");
+    }
+    let ignored = succeeded(command.output()?)?;
+    Ok(ignored
+        .split('\0')
+        .filter(|path| !path.is_empty() && !is_disposable(path))
+        .map(str::to_string)
+        .collect())
 }
 
 /// What deleting a whole repository folder would destroy. Unlike removing a worktree this
 /// takes every branch and stash with it, so anything no remote holds counts.
 pub fn repository_blocker(repository: &Path) -> io::Result<Option<String>> {
     let status = succeeded(
-        git(repository).args(["status", "--porcelain=v2", "--untracked-files=normal"]).output()?,
+        git(repository)
+            .args(["status", "--porcelain=v2", "--untracked-files=normal", "-z"])
+            .output()?,
     )?;
     if let Some(changes) = parse_status(&status).local_changes() {
         return Ok(Some(changes));
@@ -442,21 +568,55 @@ fn store_git(store: &Path) -> Command {
 
 fn parse_status(status: &str) -> WorktreeState {
     let mut state = WorktreeState::default();
-    for line in status.lines() {
+    let mut records = status.split(if status.contains('\0') { '\0' } else { '\n' });
+    while let Some(line) = records.next() {
         if let Some(commit) = line.strip_prefix("# branch.oid ") {
             state.head = commit.to_string();
         } else if let Some(head) = line.strip_prefix("# branch.head ") {
             state.branch = (head != "(detached)").then(|| head.to_string());
-        } else if let Some(ahead_behind) = line.strip_prefix("# branch.ab ") {
-            let ahead = ahead_behind.split_whitespace().next().unwrap_or("+0");
-            state.unpushed_commits = ahead.trim_start_matches('+').parse().ok();
-        } else if line.starts_with("? ") {
+        } else if let Some(path) = line.strip_prefix("? ") {
             state.untracked_files += 1;
-        } else if line.starts_with(['1', '2', 'u']) {
+            state.status_entries.push(status_entry(path, Change::New));
+        } else if let Some((kind, fields)) = line.split_once(' ') {
+            let prefix_fields = match kind {
+                "1" => 7,
+                "2" => 8,
+                "u" => 9,
+                _ => continue,
+            };
             state.uncommitted_changes += 1;
+            let mut fields = fields.splitn(prefix_fields + 1, ' ');
+            let xy = fields.next().unwrap();
+            let Some(path) = fields.nth(prefix_fields - 1) else { continue };
+            let change = if kind == "1" && matches!(xy, ".D" | "D.") {
+                Change::Deleted
+            } else {
+                Change::Modified
+            };
+            let mut entry = status_entry(path, change);
+            if change == Change::Modified {
+                entry.index_status = Some(line[..line.len() - path.len()].to_owned());
+            }
+            state.status_entries.push(entry);
+            if kind == "2" && status.contains('\0') {
+                if let Some(original) = records.next().filter(|_| xy.contains('R')) {
+                    state.status_entries.push(status_entry(original, Change::Deleted));
+                }
+            }
         }
     }
+    state.status_entries.sort_unstable_by(|a, b| (&a.path, a.change).cmp(&(&b.path, b.change)));
     state
+}
+
+fn status_entry(path: &str, change: Change) -> StatusEntry {
+    StatusEntry {
+        path: PathBuf::from(path.replace('/', "\\")),
+        change,
+        file: None,
+        ignored: false,
+        index_status: None,
+    }
 }
 
 fn is_disposable(ignored_path: &str) -> bool {
@@ -546,6 +706,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stamps_windows_device_names_and_missing_files_replaced_by_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let reserved = crate::winfs::WidePath::new(root.path())
+            .join(&[b'n' as u16, b'u' as u16, b'l' as u16])
+            .to_verbatim_path();
+        std::fs::write(&reserved, b"local data").unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        let mut entries = [status_entry("nul", Change::New), status_entry("docs", Change::Deleted)];
+        assert_eq!(stamp_status_files(root.path(), &mut entries).unwrap(), None);
+        assert_eq!(entries[0].file.as_ref().unwrap().size, 10);
+        assert!(entries[1].file.is_none());
+        std::fs::remove_file(reserved).unwrap();
+    }
+
+    #[test]
+    fn porcelain_records_distinguish_half_removed_stray_and_unsaved_work() {
+        use crate::plan::{stuck_kind, Stuck};
+        let deleted = "1 .D N... 100644 100644 000000 a b docs/missing file.md\0";
+        let new = "? local/notes with spaces.md\0";
+        let modified = "1 .M N... 100644 100644 100644 a b docs/edited.md\0";
+        let renamed = "2 R. N... 100644 100644 100644 a b R100 new name.md\0old name.md\0";
+        let conflict = "u UU N... 100644 100644 100644 100644 a b c conflict.md\0";
+        for (status, kind, expected) in [
+            (
+                deleted.to_string(),
+                Stuck::HalfRemoved,
+                vec![(r"docs\missing file.md", Change::Deleted)],
+            ),
+            (
+                format!("{deleted}{new}"),
+                Stuck::HalfRemoved,
+                vec![
+                    (r"docs\missing file.md", Change::Deleted),
+                    (r"local\notes with spaces.md", Change::New),
+                ],
+            ),
+            (
+                new.to_string(),
+                Stuck::StrayFiles,
+                vec![(r"local\notes with spaces.md", Change::New)],
+            ),
+            (
+                format!("{deleted}{new}{modified}"),
+                Stuck::UnsavedWork,
+                vec![
+                    (r"docs\edited.md", Change::Modified),
+                    (r"docs\missing file.md", Change::Deleted),
+                    (r"local\notes with spaces.md", Change::New),
+                ],
+            ),
+            (
+                renamed.to_string(),
+                Stuck::UnsavedWork,
+                vec![("new name.md", Change::Modified), ("old name.md", Change::Deleted)],
+            ),
+            (conflict.to_string(), Stuck::UnsavedWork, vec![("conflict.md", Change::Modified)]),
+        ] {
+            let state = parse_status(&status);
+            assert_eq!(stuck_kind(&state), kind);
+            assert_eq!(
+                state
+                    .status_entries
+                    .iter()
+                    .map(|entry| (entry.path.as_path(), entry.change))
+                    .collect::<Vec<_>>(),
+                expected
+                    .into_iter()
+                    .map(|(path, change)| (Path::new(path), change))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn repeated_pr_queries_reuse_successes_but_retry_failures() {
         let root = tempfile::tempdir().unwrap();
         let json = r#"{"data":{"repository":{}}}"#;
@@ -613,7 +847,8 @@ mod tests {
 
     #[test]
     fn clean_pushed_branch_has_no_blocker() {
-        let state = parse_status("# branch.oid abc\n# branch.head feature\n# branch.upstream origin/feature\n# branch.ab +0 -3\n");
+        let mut state = parse_status("# branch.oid abc\n# branch.head feature\n# branch.upstream origin/feature\n# branch.ab +0 -3\n");
+        state.exists_on_remote = true;
 
         assert_eq!(state.branch.as_deref(), Some("feature"));
         assert_eq!(state.blocker(), None);

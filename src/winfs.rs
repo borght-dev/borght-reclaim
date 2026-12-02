@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
@@ -51,6 +51,10 @@ impl WidePath {
             prefixed.extend_from_slice(&units);
         }
         Self(prefixed)
+    }
+
+    pub fn to_verbatim_path(&self) -> PathBuf {
+        std::ffi::OsString::from_wide(&self.0).into()
     }
 
     pub fn join(&self, name: &[u16]) -> Self {
