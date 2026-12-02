@@ -12,6 +12,7 @@ use crate::format;
 use crate::git::{Change, StatusEntry};
 use crate::history::CleanProblem;
 use crate::plan::{Action, Candidate, Config, KeptGroup, Plan, Proof, Stuck};
+use crate::t3;
 
 const ROW_HOVER: Color32 = Color32::from_rgb(0x15, 0x1b, 0x23);
 
@@ -63,6 +64,7 @@ pub(super) fn worktree_row(
                     muted(ui, format!("idle {}", idle(details.idle_seconds)));
                 });
                 muted(ui, format!("{} · {}", details.repository, details.folder.display()));
+                thread_line(ui, details.thread.as_ref());
                 let files = &details.ignored_local_files;
                 let warning = match files.as_slice() {
                     [] => None,
@@ -135,6 +137,18 @@ pub(super) fn worktree_row(
         );
     });
     picked
+}
+
+/// The T3 Code thread that worked in this worktree. An open thread may still need it, which is
+/// why Reclaim leaves such a worktree unticked.
+fn thread_line(ui: &mut Ui, thread: Option<&t3::Thread>) {
+    let Some(thread) = thread else { return };
+    let (text, color) = if thread.open {
+        (format!("T3 thread still open: {}", thread.title), theme::REVIEW)
+    } else {
+        (format!("Closed T3 thread: {}", thread.title), theme::MUTED)
+    };
+    label(ui, RichText::new(text).size(12.0).color(color));
 }
 
 pub(super) fn checkbox_row(
@@ -227,6 +241,7 @@ pub(super) fn stuck_row(
                         muted(ui, format!("idle {}", idle(details.idle_seconds)));
                     });
                     muted(ui, details.folder.to_string_lossy());
+                    thread_line(ui, details.thread.as_ref());
                 } else {
                     label(ui, RichText::new(&candidate.title).strong());
                     muted(ui, &candidate.detail);

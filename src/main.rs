@@ -10,6 +10,7 @@ mod journal;
 mod plan;
 mod scan;
 mod snapshot;
+mod t3;
 mod territory;
 mod treemap;
 mod winfs;

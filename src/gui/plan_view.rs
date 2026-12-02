@@ -342,7 +342,7 @@ impl PlanView {
         let hours = config.build_output_idle_hours;
         let minutes = config.active_within_minutes;
         prose(ui, format!(
-            "Ticked for you: everything rated safe, worktrees whose pull request merged at their exact commit, worktrees pushed or in another local branch after {hours} hours idle, and build output with no running process and no edit for {minutes} minutes."
+            "Ticked for you: everything rated safe, worktrees whose pull request merged at their exact commit, worktrees pushed or in another local branch after {hours} hours idle, and build output with no running process and no edit for {minutes} minutes. A worktree whose T3 thread is still open stays unticked."
         ));
         let worktrees = &self.selection.rows.worktrees;
         let other = &self.selection.rows.other_ready;

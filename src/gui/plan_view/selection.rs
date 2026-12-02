@@ -256,6 +256,7 @@ mod tests {
                 folder: folder.into(),
                 ignored_local_files: Vec::new(),
                 status_entries: Vec::new(),
+                thread: None,
             });
             candidate
         };
