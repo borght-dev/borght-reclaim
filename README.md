@@ -85,6 +85,35 @@ reclaim config                     print the effective configuration
 
 In the window, the buttons in the header switch between local disks. Click a tile in the treemap to select it, double-click to zoom in, right-click to zoom out. The list on the right holds the clean-up plan. Nothing is deleted until you press Clean and confirm.
 
+## Cleanup history
+
+Reclaim records local history in `%LOCALAPPDATA%\borght-reclaim\history.sqlite3`.
+SQLite is bundled; no database server or separate installation is needed.
+
+The window records offered plans with configuration and selection state, explicit selection
+changes, manual deletion requests, confirmations and cancellations. CLI plans and cleanups
+use separate session sources; dry runs are recorded without counting as confirmed cleanup.
+Every cleanup records its chosen candidates, each target's outcome and skip/failure reason,
+and volume free space before and after. Events carry Unix millisecond timestamps, session
+and application version; target outcomes link to their cleanup run.
+
+```powershell
+reclaim history
+```
+
+This prints explicit select/deselect counts and confirmed candidate counts by source and
+category, plus completed cleanup totals. Default selections are not explicit preferences.
+Offered plans can repeat during quick/thorough analysis and rescans, so raw offer counts
+are not an acceptance rate. Paths and candidate metadata remain available in event JSON
+for detailed SQL analysis. An unfinished run means completion was not recorded; individual
+target outcomes may still exist. Free-space changes can include other processes' activity.
+
+History stays on this machine and includes full paths, not file contents. It is retained
+until you remove it. Startup database errors prevent opening the window or starting a CLI
+cleanup; later write errors appear in the window and on stderr. Cleanup safety checks and
+confirmation rules remain unchanged. Recording history does not enable automatic cleanup.
+Existing running windows must be restarted with the updated executable to begin recording.
+
 ## Configuration
 
 Thresholds live in `%USERPROFILE%\.reclaim.json`. Every key is optional. `reclaim config` prints the values in effect.

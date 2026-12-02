@@ -4,46 +4,51 @@ mod theme;
 mod tree_view;
 mod treemap_view;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Layout, Pos2, Rect, RichText, Sense};
+use eframe::egui::{self, Align, Layout, Pos2, RichText, Sense, Stroke};
 
 use crate::clean::{self, CleanProgress, CleanReport, Outcome};
 use crate::format;
-use crate::plan::{self, Action, Candidate, Config, Depth, Kind, Plan, Safety, Target};
+use crate::history::History;
+use crate::plan::{
+    self, Action, Candidate, Config, Depth, KeptGroup, Kind, Plan, Safety, Section, Stuck, Target,
+};
 use crate::scan::{NodeId, ScanProgress, Tree, ROOT};
 use crate::snapshot;
 use crate::winfs::{self, VolumeSpace};
-use plan_view::{Activity, PlanView};
+use plan_view::{Pick, PlanView};
+use serde_json::json;
 use theme::Ratings;
 use tree_view::TreeView;
 use treemap_view::TreemapView;
 
-const FRAMES_BEFORE_SCREENSHOT: u32 = 6;
-const CANDIDATES_LISTED_IN_CONFIRMATION: usize = 12;
+const SCRIPT_SETTLE_TIME: Duration = Duration::from_millis(450);
 
 pub enum Intent {
     Focus(NodeId),
     Zoom(NodeId),
     Delete(NodeId),
-    Clean(Vec<usize>),
+    Clean { chosen: Vec<usize>, freed: u64 },
+    SelectionChanged(usize, Pick),
+    StopOffering(KeptGroup),
 }
 
-/// Drives the window without a person: an optional click once a scan is shown, then a
-/// picture of the settled result, then exit.
+/// Replays clicks after analysis and saves the settled result.
 #[derive(Default)]
 pub struct Script {
     pub screenshot: Option<PathBuf>,
-    pub click: Option<[f32; 2]>,
+    pub clicks: VecDeque<[f32; 2]>,
 }
 
 pub fn run(config: Config, root: PathBuf, script: Script) -> Result<(), String> {
+    let history = History::open("gui")?;
     detach_console_when_launched_alone();
     let root = std::path::absolute(&root).map_err(|error| error.to_string())?;
     let options = eframe::NativeOptions {
@@ -59,7 +64,7 @@ pub fn run(config: Config, root: PathBuf, script: Script) -> Result<(), String> 
         options,
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx);
-            Ok(Box::new(App::new(creation.egui_ctx.clone(), config, root, script)))
+            Ok(Box::new(App::new(creation.egui_ctx.clone(), config, root, script, history)))
         }),
     )
     .map_err(|error| error.to_string())
@@ -126,7 +131,13 @@ struct Cleaning {
     tree_generation: u64,
 }
 
+struct Confirmation {
+    candidates: Vec<Candidate>,
+    freed: u64,
+}
+
 struct App {
+    history: History,
     context: egui::Context,
     config: Config,
     root: PathBuf,
@@ -145,8 +156,9 @@ struct App {
     plan: Plan,
     ratings: Ratings,
     analysing: Option<Receiver<Analysis>>,
+    plan_made_at: Option<String>,
 
-    awaiting_confirmation: Option<Vec<Candidate>>,
+    awaiting_confirmation: Option<Confirmation>,
     cleaning: Option<Cleaning>,
     report: Option<CleanReport>,
     deleted_nodes: Vec<NodeId>,
@@ -155,16 +167,27 @@ struct App {
     tree_view: TreeView,
     treemap_view: TreemapView,
     plan_view: PlanView,
+    folder_map: bool,
+    config_error: Option<String>,
 
     script: Script,
-    frames_since_ready: u32,
+    script_settling_since: Option<Instant>,
+    script_pressed_at: Option<Pos2>,
+    screenshot_requested: bool,
     logo: egui::TextureHandle,
 }
 
 impl App {
-    fn new(context: egui::Context, config: Config, root: PathBuf, script: Script) -> Self {
+    fn new(
+        context: egui::Context,
+        config: Config,
+        root: PathBuf,
+        script: Script,
+        history: History,
+    ) -> Self {
         let logo = brand::logo(&context);
         let mut app = Self {
+            history,
             context,
             config,
             volume: None,
@@ -179,6 +202,7 @@ impl App {
             plan: Plan::default(),
             ratings: Ratings::new(),
             analysing: None,
+            plan_made_at: None,
             awaiting_confirmation: None,
             cleaning: None,
             report: None,
@@ -186,11 +210,16 @@ impl App {
             focused: None,
             tree_view: TreeView::new(),
             treemap_view: TreemapView::new(),
-            plan_view: PlanView::new(),
+            plan_view: PlanView::default(),
+            folder_map: false,
+            config_error: None,
             script,
-            frames_since_ready: 0,
+            script_settling_since: None,
+            script_pressed_at: None,
+            screenshot_requested: false,
             logo,
         };
+        app.plan_view.read_history(&app.history);
         app.measure_volumes();
         app.start_scan(false);
         app
@@ -215,12 +244,14 @@ impl App {
         self.plan = Plan::default();
         self.ratings.clear();
         self.analysing = None;
+        self.plan_made_at = None;
         self.report = None;
         self.deleted_nodes.clear();
         self.focused = None;
         self.tree_view = TreeView::new();
         self.treemap_view = TreemapView::new();
-        self.plan_view = PlanView::new();
+        self.plan_view = PlanView::default();
+        self.plan_view.read_history(&self.history);
         self.measure_volumes();
         self.context.send_viewport_cmd(egui::ViewportCommand::Title(window_title(&self.root)));
 
@@ -257,7 +288,7 @@ impl App {
         self.scanning = Some(Scanning { root: self.root.clone(), progress, news });
     }
 
-    fn start_analysis(&mut self) {
+    fn start_analysis(&mut self, depths: &'static [Depth]) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
@@ -265,9 +296,11 @@ impl App {
         let (config, context, generation) =
             (self.config.clone(), self.context.clone(), self.tree_generation);
         std::thread::spawn(move || {
-            for depth in [Depth::Quick, Depth::Thorough] {
+            for &depth in depths {
                 let plan = plan::analyze(&tree, &config, depth);
-                let _ = sender.send(Analysis { tree_generation: generation, depth, plan });
+                if sender.send(Analysis { tree_generation: generation, depth, plan }).is_err() {
+                    break;
+                }
                 context.request_repaint();
             }
         });
@@ -275,7 +308,10 @@ impl App {
     }
 
     fn start_clean(&mut self, candidates: Vec<Candidate>) {
-        let progress = Arc::new(CleanProgress::default());
+        let progress = Arc::new(CleanProgress {
+            history: Some(self.history.start_clean(&self.root, &candidates)),
+            ..Default::default()
+        });
         let (sender, finished) = mpsc::channel();
         let (root, context, shared_progress, chosen) =
             (self.root.clone(), self.context.clone(), Arc::clone(&progress), candidates.clone());
@@ -294,7 +330,7 @@ impl App {
 
     /// Node ids are only valid within one scan, so everything the views remember is carried
     /// over by path and the old plan is dropped until the new tree has been analysed.
-    fn adopt_tree(&mut self, tree: Tree) {
+    fn adopt_tree(&mut self, tree: Tree, current: bool) {
         let remembered = self.tree.as_deref().map(|old| {
             let focused = self.focused.map(|node| old.path(node));
             (self.tree_view.expanded_paths(old), focused, old.path(self.treemap_view.zoom()))
@@ -311,12 +347,33 @@ impl App {
         self.content_generation += 1;
         self.deleted_nodes.clear();
         self.plan = Plan::default();
+        self.plan_made_at = None;
+        self.plan_view.clear_current();
         self.ratings.clear();
-        self.start_analysis();
+        // The current scan must not see git from an inspection of the saved snapshot.
+        let depths: &[_] = if current { &[Depth::Quick, Depth::Thorough] } else { &[Depth::Quick] };
+        self.start_analysis(depths);
     }
 
-    fn adopt_plan(&mut self, plan: Plan) {
-        self.plan_view.adopt(&self.plan, &plan);
+    fn adopt_plan(&mut self, mut plan: Plan, depth: Depth) {
+        plan.candidates.retain(|candidate| {
+            !matches!(candidate.section, Section::UsuallyKept(group) if self.config.stop_offering.contains(&group))
+        });
+        if let Some(tree) = self.tree.as_deref() {
+            self.plan_view.adopt(tree, &plan, depth == Depth::Thorough, &self.history);
+        }
+        self.history.record(
+            &self.root,
+            "plan_offered",
+            json!({
+                "candidates": plan.candidates,
+                "selected": self.plan_view.selection(),
+                "config": self.config,
+            }),
+        );
+        if depth == Depth::Thorough {
+            self.plan_made_at = format::local_clock(winfs::unix_seconds_now() * 1000);
+        }
         self.plan = plan;
         self.rate_targets();
     }
@@ -339,25 +396,36 @@ impl App {
             self.scanning.as_ref().and_then(|scanning| scanning.news.try_recv().ok())
         {
             match news {
-                ScanNews::Remembered(tree) => self.adopt_tree(tree),
+                ScanNews::Remembered(tree) => self.adopt_tree(tree, false),
                 ScanNews::Finished(result) => {
                     self.scanning = None;
                     self.measure_volumes();
                     match result {
-                        Ok(tree) => self.adopt_tree(tree),
-                        Err(error) => self.scan_error = Some(error.to_string()),
+                        Ok(tree) => self.adopt_tree(tree, true),
+                        Err(error) => {
+                            self.scan_error = Some(error.to_string());
+                            if self.plan_made_at.is_none() {
+                                self.start_analysis(&[Depth::Quick, Depth::Thorough]);
+                            }
+                        }
                     }
                 }
             }
         }
-        while let Some(analysis) =
-            self.analysing.as_ref().and_then(|analysed| analysed.try_recv().ok())
-        {
-            if analysis.depth == Depth::Thorough {
-                self.analysing = None;
-            }
-            if analysis.tree_generation == self.tree_generation {
-                self.adopt_plan(analysis.plan);
+        while let Some(news) = self.analysing.as_ref().map(Receiver::try_recv) {
+            match news {
+                Ok(analysis) if analysis.tree_generation == self.tree_generation => {
+                    if analysis.depth == Depth::Thorough {
+                        self.analysing = None;
+                    }
+                    self.adopt_plan(analysis.plan, analysis.depth);
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.analysing = None;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if let Some(report) =
@@ -383,19 +451,18 @@ impl App {
                 .flat_map(|candidate| &candidate.targets)
                 .filter(|target| removed.contains(target.path.as_path()));
             self.deleted_nodes.extend(removed_targets.map(|target| target.node));
-            let kept: Vec<bool> = self
-                .plan
-                .candidates
-                .iter()
-                .map(|candidate| {
-                    !candidate.targets.iter().all(|target| removed.contains(target.path.as_path()))
-                })
-                .collect();
-            let mut still_listed = kept.iter().copied();
-            self.plan.candidates.retain(|_| still_listed.next().unwrap());
-            self.plan_view.keep_candidates(&kept);
+            self.plan.candidates.retain(|candidate| {
+                !candidate
+                    .targets
+                    .iter()
+                    .all(|target| target.path.ancestors().any(|path| removed.contains(path)))
+            });
+            if let Some(tree) = self.tree.as_deref() {
+                self.plan_view.adopt(tree, &self.plan, false, &self.history);
+            }
             self.rate_targets();
         }
+        self.plan_view.read_history(&self.history);
         self.measure_volumes();
         self.report = Some(report);
         if self.scanning.is_none() {
@@ -430,84 +497,167 @@ impl App {
                     self.tree_view.reveal(&tree, node);
                 }
                 Intent::Zoom(node) => self.treemap_view.set_zoom(node),
-                Intent::Delete(node) => {
-                    self.awaiting_confirmation = Some(vec![manual_candidate(&tree, node)]);
+                Intent::Delete(node)
+                    if self.cleaning.is_none() && self.awaiting_confirmation.is_none() =>
+                {
+                    let candidate = manual_candidate(&tree, node);
+                    self.awaiting_confirmation =
+                        Some(Confirmation { freed: candidate.frees, candidates: vec![candidate] });
+                    self.record_request("manual");
                 }
-                Intent::Clean(chosen) => {
-                    let candidates =
-                        chosen.iter().map(|&index| self.plan.candidates[index].clone());
-                    self.awaiting_confirmation = Some(candidates.collect());
+                Intent::Clean { chosen, freed }
+                    if self.cleaning.is_none() && self.awaiting_confirmation.is_none() =>
+                {
+                    let mut candidates: Vec<_> = chosen
+                        .iter()
+                        .map(|&index| {
+                            let mut candidate = self.plan.candidates[index].clone();
+                            if matches!(candidate.section, Section::NeedsLook(_)) {
+                                candidate.ticked = true;
+                            }
+                            candidate
+                        })
+                        .collect();
+                    // Recheck approved files before another selected target can change the list.
+                    candidates.sort_by_key(|candidate| {
+                        !matches!(candidate.section, Section::NeedsLook(_))
+                    });
+                    self.awaiting_confirmation = Some(Confirmation { candidates, freed });
+                    self.record_request("plan");
                 }
+                Intent::Clean { .. } | Intent::Delete(_) => {}
+                Intent::SelectionChanged(index, pick) => {
+                    self.history.record(
+                        &self.root,
+                        "selection_changed",
+                        json!({
+                            "candidate": self.plan.candidates[index],
+                            "selected": pick != Pick::Keep,
+                            "choice": pick.label(),
+                        }),
+                    );
+                }
+                Intent::StopOffering(group) => match Config::stop_offering(group) {
+                    Ok(()) => {
+                        self.config_error = None;
+                        self.config.stop_offering.push(group);
+                        self.plan
+                            .candidates
+                            .retain(|candidate| candidate.section != Section::UsuallyKept(group));
+                        self.plan_view.adopt(&tree, &self.plan, false, &self.history);
+                        self.rate_targets();
+                    }
+                    Err(error) => {
+                        self.config_error =
+                            Some(format!("Could not stop offering this group: {error}"))
+                    }
+                },
             }
         }
+    }
+
+    fn record_request(&self, origin: &str) {
+        self.history.record(
+            &self.root,
+            "clean_requested",
+            json!({
+                "origin": origin,
+                "candidates": self.awaiting_confirmation.as_ref().map(|confirmation| &confirmation.candidates),
+                "offered": self.plan.candidates,
+                "selected": self.plan_view.selection(),
+            }),
+        );
     }
 
     fn show_header(&mut self, context: &egui::Context) {
         let frame = egui::Frame::new()
             .fill(theme::BACKGROUND)
-            .inner_margin(egui::Margin::symmetric(16, 12));
+            .inner_margin(egui::Margin::symmetric(24, 10));
         egui::TopBottomPanel::top("header").frame(frame).show(context, |ui| {
-            ui.horizontal(|ui| {
+            let cramped = ui.available_width() < 1160.0;
+            ui.horizontal_wrapped(|ui| {
                 let logo_size = egui::Vec2::splat(brand::HEADER_LOGO_POINTS);
                 ui.image((self.logo.id(), logo_size));
-                ui.label(RichText::new("Reclaim").size(21.0).strong());
+                ui.label(RichText::new("Reclaim").size(20.0).strong());
+                ui.add_space(6.0);
                 self.show_drives(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let is_idle = self.scanning.is_none();
-                    let full_scan = egui::Button::new("Full scan");
-                    if ui
-                        .add_enabled(is_idle, full_scan)
-                        .on_hover_text("walk every folder again; takes minutes on a busy volume")
-                        .clicked()
-                    {
-                        self.start_scan(true);
-                    }
-                    if ui
-                        .add_enabled(is_idle, egui::Button::new("Refresh"))
-                        .on_hover_text("re-read only the folders the change journal says changed")
-                        .clicked()
-                    {
-                        self.start_scan(false);
-                    }
-                    self.show_scan_status(ui);
-                });
+                if !cramped {
+                    self.show_header_actions(ui);
+                }
             });
-            ui.add_space(6.0);
-            if let Some(volume) = self.volume {
-                show_volume(ui, volume, &self.plan);
+            if cramped {
+                self.show_header_actions(ui);
             }
+            for error in [self.history.error().as_deref(), self.config_error.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
+            }
+        });
+    }
+
+    fn show_header_actions(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let map = if self.folder_map { "Back to the list" } else { "Folder map" };
+            let button = egui::Button::new(RichText::new(map).color(theme::MUTED))
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .corner_radius(6.0)
+                .min_size(egui::vec2(0.0, 36.0));
+            if ui.add(button).clicked() {
+                self.folder_map = !self.folder_map;
+            }
+            let can_refresh =
+                self.scanning.is_none() && self.analysing.is_none() && self.cleaning.is_none();
+            if self.folder_map
+                && ui
+                    .add_enabled(can_refresh, plan_view::standard_button("Full scan", 36.0))
+                    .on_hover_text("Walk every folder again")
+                    .clicked()
+            {
+                self.start_scan(true);
+            }
+            if ui
+                .add_enabled(can_refresh, plan_view::standard_button("Refresh", 36.0))
+                .on_hover_text("Re-read the folders changed since the last scan")
+                .clicked()
+            {
+                self.start_scan(false);
+            }
+            self.show_scan_status(ui);
         });
     }
 
     /// One button per local disk; a scan of a folder shows that folder beside them.
     fn show_drives(&mut self, ui: &mut egui::Ui) {
-        let may_switch = self.cleaning.is_none();
+        let may_switch = self.cleaning.is_none() && self.awaiting_confirmation.is_none();
         let mut chosen = None;
         for drive in &self.drives {
-            let letter = drive.root.display().to_string();
-            let label = match drive.space {
-                Some(space) => {
-                    format!(
-                        "{}  {} free",
-                        letter.trim_end_matches('\\'),
-                        format::bytes(space.free_bytes)
-                    )
-                }
-                None => letter,
+            let root = drive.root.display().to_string();
+            let letter = root.trim_end_matches('\\');
+            let text = match drive.space {
+                Some(space) => format!("{letter}  {} free", format::bytes(space.free_bytes)),
+                None => letter.to_owned(),
             };
-            let is_shown = is_same_folder(&drive.root, &self.root);
-            let button = egui::Button::new(RichText::new(label).monospace()).selected(is_shown);
-            let clicked = ui
-                .add_enabled(may_switch, button)
-                .on_hover_text(format!("show {}", drive.root.display()))
-                .clicked();
-            if clicked && !is_shown {
+            let selected = is_same_folder(&drive.root, &self.root);
+            let (fill, stroke, color) = if selected {
+                (theme::SELECTED_FILL, theme::ACCENT, theme::TEXT)
+            } else {
+                (theme::RAISED, theme::BORDER, theme::SOFT_TEXT)
+            };
+            let button = egui::Button::new(RichText::new(text).monospace().size(13.0).color(color))
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, stroke))
+                .corner_radius(6.0)
+                .min_size(egui::vec2(0.0, 36.0));
+            if ui.add_enabled(may_switch, button).on_hover_text(format!("Show {root}")).clicked()
+                && !selected
+            {
                 chosen = Some(drive.root.clone());
             }
         }
-        let shows_whole_drive =
-            self.drives.iter().any(|drive| is_same_folder(&drive.root, &self.root));
-        if !shows_whole_drive {
+        if !self.drives.iter().any(|drive| is_same_folder(&drive.root, &self.root)) {
             ui.label(
                 RichText::new(self.root.display().to_string()).monospace().color(theme::MUTED),
             );
@@ -518,37 +668,29 @@ impl App {
     }
 
     fn show_scan_status(&self, ui: &mut egui::Ui) {
-        if let Some(scanning) = &self.scanning {
-            let status = format!(
-                "{}  ·  {} files  ·  {}",
-                scanning.progress.status(),
-                format::count(scanning.progress.files.load(Ordering::Relaxed)),
-                format::bytes(scanning.progress.bytes.load(Ordering::Relaxed)),
-            );
-            ui.label(RichText::new(status).monospace().color(theme::ACCENT));
-            ui.spinner();
+        let (status, color) = if let Some(error) = &self.scan_error {
+            (format!("Scan failed: {error}"), theme::DANGER)
+        } else if let Some(scanning) = &self.scanning {
             self.context.request_repaint_after(Duration::from_millis(120));
-        }
-        if let Some(error) = &self.scan_error {
-            ui.label(RichText::new(format!("scan failed: {error}")).color(theme::DANGER));
-        }
-        if let Some(tree) = &self.tree {
-            let stats = tree.stats;
-            let age = format::age((winfs::unix_seconds_now() - stats.finished_unix).max(0));
-            let pass = match stats.refreshed_directories {
-                Some(changed) => format!("{} changed folders re-read", format::count(changed)),
-                None => "every folder walked".to_string(),
+            let files = format::count(scanning.progress.files.load(Ordering::Relaxed));
+            (format!("{} · {files} files", scanning.progress.status()), theme::MUTED)
+        } else if let Some(tree) = &self.tree {
+            let files = format::count(tree.stats.files);
+            let status = if self.analysing.is_some() {
+                format!("{files} files · checking worktrees…")
+            } else if let Some(time) = &self.plan_made_at {
+                format!(
+                    "{files} files · plan made at {time}, worktrees checked against git and GitHub"
+                )
+            } else {
+                format!("{files} files · worktrees checked against git and GitHub")
             };
-            let scanned = format!(
-                "{} files in {} folders  ·  {pass} {age} ago in {:.1}s",
-                format::count(stats.files),
-                format::count(stats.directories),
-                stats.elapsed.as_secs_f64(),
-            );
-            ui.label(RichText::new(scanned).small().color(theme::MUTED));
-        }
+            (status, theme::MUTED)
+        } else {
+            return;
+        };
+        ui.add(egui::Label::new(RichText::new(status).size(12.0).color(color)).wrap());
     }
-
     fn show_first_scan(&self, context: &egui::Context) {
         egui::CentralPanel::default().show(context, |ui| {
             ui.vertical_centered(|ui| {
@@ -571,54 +713,63 @@ impl App {
     }
 
     fn show_confirmation(&mut self, context: &egui::Context) {
-        let Some(candidates) = &self.awaiting_confirmation else {
+        let Some(confirmation) = &self.awaiting_confirmation else {
             return;
         };
         let mut decision = None;
         let modal = egui::Modal::new(egui::Id::new("confirm-clean")).show(context, |ui| {
             ui.set_width(560.0);
-            let bytes: u64 = candidates.iter().map(|candidate| candidate.frees).sum();
-            let items: usize = candidates.iter().map(|candidate| candidate.targets.len()).sum();
-            ui.label(RichText::new(format!("Delete {items} items for good?")).size(18.0).strong());
+            let heading = if confirmation.candidates.len() == 1 {
+                "Delete this item for good?"
+            } else {
+                "Delete these items for good?"
+            };
+            ui.label(RichText::new(heading).size(18.0).strong());
             let summary = format!(
-                "About {} comes back. Nothing goes to the recycle bin. Anything still open is skipped.",
-                format::bytes(bytes)
+                "About {} comes back. Nothing goes to the Recycle Bin. Anything still open is skipped.",
+                format::bytes(confirmation.freed)
             );
             ui.label(RichText::new(summary).color(theme::MUTED));
             ui.add_space(8.0);
-            for candidate in candidates.iter().take(CANDIDATES_LISTED_IN_CONFIRMATION) {
-                ui.horizontal(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.0, theme::safety_color(candidate.safety));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format::bytes(candidate.frees)).monospace());
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let line = format!("{}  ·  {}", candidate.title, candidate.detail);
-                            ui.add(egui::Label::new(line).truncate());
+            egui::ScrollArea::vertical().max_height((context.screen_rect().height() - 230.0).min(510.0))
+                .auto_shrink([false, true]).show(ui, |ui| {
+                    for (index, candidate) in confirmation.candidates.iter().enumerate() {
+                        ui.push_id(index, |ui| {
+                            let unsaved = candidate.section == Section::NeedsLook(Stuck::UnsavedWork);
+                            let color = if unsaved { theme::SOFT_RED } else { theme::safety_color(candidate.safety) };
+                            let text_width = ui.available_width() - 110.0;
+                            ui.horizontal_top(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.0, color);
+                                let warning = if unsaved { " · unsaved work" } else { "" };
+                                let line = format!("{} · {}{warning}", candidate.title, candidate.detail);
+                                let text = RichText::new(line);
+                                ui.vertical(|ui| {
+                                    ui.set_width(text_width);
+                                    ui.add(egui::Label::new(if unsaved { text.color(color) } else { text }).wrap());
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    ui.label(RichText::new(format::bytes(candidate.frees)).monospace());
+                                });
+                            });
+                            if let Some(details) = &candidate.worktree {
+                                if matches!(candidate.section, Section::NeedsLook(_)) {
+                                    let count = details.status_entries.len();
+                                    let noun = if count == 1 { "file" } else { "files" };
+                                    ui.collapsing(format!("{count} {noun} checked by git"), |ui| {
+                                        plan_view::file_list(ui, &details.status_entries);
+                                    });
+                                }
+                            }
                         });
-                    });
+                    }
                 });
-            }
-            if candidates.len() > CANDIDATES_LISTED_IN_CONFIRMATION {
-                let more = candidates.len() - CANDIDATES_LISTED_IN_CONFIRMATION;
-                ui.label(RichText::new(format!("… and {more} more")).small().color(theme::MUTED));
-            }
-            let needs_judgement = candidates.iter().filter(|candidate| candidate.safety == Safety::Review).count();
-            if needs_judgement > 0 {
-                ui.add_space(6.0);
-                let warning = format!("{needs_judgement} of these are rated “your call”, not “safe”.");
-                ui.label(RichText::new(warning).color(theme::REVIEW));
-            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let delete = egui::Button::new(RichText::new("Delete permanently").strong().color(theme::BACKGROUND))
                     .fill(theme::DANGER);
-                if ui.add(delete).clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    decision = Some(false);
-                }
+                if ui.add(delete).clicked() { decision = Some(true); }
+                if ui.button("Cancel").clicked() { decision = Some(false); }
             });
         });
         if modal.should_close() {
@@ -626,28 +777,36 @@ impl App {
         }
         match decision {
             Some(true) => {
-                let candidates = self.awaiting_confirmation.take().unwrap();
-                self.start_clean(candidates);
+                let confirmation = self.awaiting_confirmation.take().unwrap();
+                self.start_clean(confirmation.candidates);
             }
-            Some(false) => self.awaiting_confirmation = None,
+            Some(false) => {
+                let confirmation = self.awaiting_confirmation.take().unwrap();
+                self.history.record(
+                    &self.root,
+                    "confirmation_cancelled",
+                    json!({
+                        "candidates": confirmation.candidates,
+                    }),
+                );
+            }
             None => {}
         }
     }
-
-    fn take_screenshot_when_ready(&mut self, context: &egui::Context) {
-        let Some(file) = self.script.screenshot.clone() else {
+    fn run_script(&mut self, context: &egui::Context) {
+        if self.script.screenshot.is_none() && self.script.clicks.is_empty() {
             return;
-        };
+        }
         let captured = context.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
                 _ => None,
             })
         });
-        if let Some(image) = captured {
+        if let (Some(image), Some(file)) = (captured, &self.script.screenshot) {
             let [width, height] = image.size;
             let saved = image::save_buffer(
-                &file,
+                file,
                 image.as_raw(),
                 width as u32,
                 height as u32,
@@ -660,36 +819,49 @@ impl App {
             return;
         }
         let is_settled = self.tree.is_some() && self.scanning.is_none() && self.analysing.is_none();
-        if is_settled && self.script.click.is_none() {
-            self.frames_since_ready += 1;
-            if self.frames_since_ready == FRAMES_BEFORE_SCREENSHOT {
+        if is_settled {
+            let since = self.script_settling_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= SCRIPT_SETTLE_TIME
+                && self.script.clicks.is_empty()
+                && !self.screenshot_requested
+            {
+                self.screenshot_requested = true;
                 context.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                     egui::UserData::default(),
                 ));
             }
+        } else {
+            self.script_settling_since = None;
         }
         context.request_repaint_after(Duration::from_millis(50));
     }
 }
 
 impl eframe::App for App {
-    /// The scripted click arrives as one move, press and release, after whatever the real
-    /// pointer did this frame.
-    fn raw_input_hook(&mut self, _context: &egui::Context, raw_input: &mut egui::RawInput) {
-        if self.tree.is_none() {
-            return;
-        }
-        let Some([x, y]) = self.script.click.take() else {
-            return;
+    /// Keep a press down for a frame so the scroll bar responds like it does to a mouse.
+    fn raw_input_hook(&mut self, context: &egui::Context, raw_input: &mut egui::RawInput) {
+        let (position, pressed) = if let Some(position) = self.script_pressed_at.take() {
+            (position, false)
+        } else {
+            if self.script_settling_since.is_none_or(|since| since.elapsed() < SCRIPT_SETTLE_TIME) {
+                return;
+            }
+            let Some([x, y]) = self.script.clicks.pop_front() else {
+                return;
+            };
+            let position = Pos2::new(x, y);
+            self.script_pressed_at = Some(position);
+            raw_input.events.push(egui::Event::PointerMoved(position));
+            context.request_repaint();
+            (position, true)
         };
-        let position = Pos2::new(x, y);
-        let button = |pressed| egui::Event::PointerButton {
+        self.script_settling_since = Some(Instant::now());
+        raw_input.events.push(egui::Event::PointerButton {
             pos: position,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
-        };
-        raw_input.events.extend([egui::Event::PointerMoved(position), button(true), button(false)]);
+        });
     }
 
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
@@ -698,57 +870,98 @@ impl eframe::App for App {
 
         let Some(tree) = self.tree.clone() else {
             self.show_first_scan(context);
-            self.take_screenshot_when_ready(context);
+            self.run_script(context);
             return;
         };
         let mut intents = Vec::new();
 
-        let plan_frame = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(12));
-        egui::SidePanel::right("plan")
-            .frame(plan_frame)
-            .default_width(480.0)
-            .width_range(380.0..=720.0)
-            .show(context, |ui| {
-                let activity = match (&self.cleaning, &self.analysing) {
-                    (Some(cleaning), _) => Activity::Cleaning(&cleaning.progress),
-                    (None, Some(_)) => Activity::Analysing,
-                    (None, None) => Activity::Idle,
-                };
-                intents.extend(self.plan_view.show(
-                    ui,
-                    &tree,
-                    &self.plan,
-                    activity,
-                    self.report.as_ref(),
-                ));
+        if !self.folder_map {
+            let frame = egui::Frame::new()
+                .fill(theme::BACKGROUND)
+                .inner_margin(egui::Margin::symmetric(0, 10));
+            let drive = winfs::volume_root(&self.root);
+            let drive = drive.to_string_lossy();
+            egui::TopBottomPanel::top("cleanup-summary").frame(frame).show(context, |ui| {
+                plan_view::centered(ui, |ui| {
+                    intents.extend(self.plan_view.show_summary(
+                        ui,
+                        &tree,
+                        &self.plan,
+                        self.volume,
+                        drive.trim_end_matches('\\'),
+                        self.scanning.is_none()
+                            && self.analysing.is_none()
+                            && self.cleaning.is_none(),
+                    ));
+                });
             });
+        }
 
-        let flush = egui::Frame::new().fill(theme::PANEL);
-        egui::TopBottomPanel::bottom("treemap")
-            .frame(flush)
-            .resizable(true)
-            .default_height(400.0)
-            .height_range(160.0..=760.0)
-            .show(context, |ui| {
-                ui.add_space(4.0);
-                intents.extend(self.treemap_view.show(
+        if self.cleaning.is_some() || self.report.is_some() {
+            let frame = egui::Frame::new().fill(theme::BACKGROUND);
+            egui::TopBottomPanel::top("cleanup-feedback").frame(frame).show(context, |ui| {
+                plan_view::centered(ui, |ui| {
+                    if let Some(cleaning) = &self.cleaning {
+                        plan_view::show_progress(ui, &cleaning.progress);
+                        context.request_repaint_after(Duration::from_millis(100));
+                    } else if let Some(report) = &self.report {
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            plan_view::show_report(ui, report);
+                        });
+                    }
+                });
+            });
+        }
+
+        if self.folder_map {
+            let flush = egui::Frame::new().fill(theme::PANEL);
+            egui::TopBottomPanel::bottom("treemap")
+                .frame(flush)
+                .resizable(true)
+                .default_height(400.0)
+                .height_range(160.0..=760.0)
+                .show(context, |ui| {
+                    ui.add_space(4.0);
+                    intents.extend(self.treemap_view.show(
+                        ui,
+                        &tree,
+                        self.focused,
+                        &self.ratings,
+                        self.content_generation,
+                    ));
+                });
+            egui::CentralPanel::default().frame(flush).show(context, |ui| {
+                let now_unix = winfs::unix_seconds_now();
+                intents.extend(self.tree_view.show(
                     ui,
                     &tree,
                     self.focused,
                     &self.ratings,
-                    self.content_generation,
+                    now_unix,
                 ));
             });
-
-        egui::CentralPanel::default().frame(flush).show(context, |ui| {
-            let now_unix = winfs::unix_seconds_now();
-            intents.extend(self.tree_view.show(ui, &tree, self.focused, &self.ratings, now_unix));
-        });
+        } else {
+            let frame = egui::Frame::new()
+                .fill(theme::BACKGROUND)
+                .inner_margin(egui::Margin::symmetric(0, 12));
+            egui::CentralPanel::default().frame(frame).show(context, |ui| {
+                plan_view::centered(ui, |ui| {
+                    let editable = self.cleaning.is_none() && self.awaiting_confirmation.is_none();
+                    intents.extend(self.plan_view.show(
+                        ui,
+                        &tree,
+                        &self.plan,
+                        &self.config,
+                        editable,
+                    ));
+                });
+            });
+        }
 
         drop(tree);
         self.apply(intents);
         self.show_confirmation(context);
-        self.take_screenshot_when_ready(context);
+        self.run_script(context);
     }
 }
 
@@ -759,6 +972,9 @@ fn manual_candidate(tree: &Tree, node: NodeId) -> Candidate {
     Candidate {
         kind: if is_directory { Kind::StaleFolder } else { Kind::LargeFile },
         safety: Safety::Review,
+        section: crate::plan::Section::Ready,
+        ticked: false,
+        worktree: None,
         title: path.display().to_string(),
         detail: "picked by hand in the tree".to_string(),
         reason: "not checked against any clean-up rule".to_string(),
@@ -769,54 +985,4 @@ fn manual_candidate(tree: &Tree, node: NodeId) -> Candidate {
         targets: vec![Target { node, path: path.clone(), frees: details.frees }],
         occupancy_root: is_directory.then_some(path),
     }
-}
-
-/// One bar for the whole volume: what is used, what the plan can give back, what is free.
-fn show_volume(ui: &mut egui::Ui, volume: VolumeSpace, plan: &Plan) {
-    let total = volume.total_bytes.max(1);
-    let used = total.saturating_sub(volume.free_bytes);
-    let safe = plan.frees(Safety::Safe).min(used);
-    let review = plan.frees(Safety::Review).min(used - safe);
-    let free_share = volume.free_bytes as f32 / total as f32;
-    let free_color = match free_share {
-        share if share < 0.05 => theme::DANGER,
-        share if share < 0.12 => theme::REVIEW,
-        _ => theme::TEXT,
-    };
-
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format::bytes(volume.free_bytes))
-                .size(26.0)
-                .monospace()
-                .color(free_color),
-        );
-        ui.label(RichText::new(format!("free of {}", format::bytes(total))).color(theme::MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            legend(ui, theme::REVIEW, &format!("your call {}", format::bytes(review)));
-            legend(ui, theme::SAFE, &format!("safe to remove {}", format::bytes(safe)));
-            legend(ui, theme::USED, &format!("in use {}", format::bytes(used - safe - review)));
-        });
-    });
-
-    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(bar, 4.0, theme::RAISED);
-    let mut left = bar.left();
-    let segments =
-        [(used - safe - review, theme::USED), (review, theme::REVIEW), (safe, theme::SAFE)];
-    for (bytes, color) in segments {
-        let width = bar.width() * bytes as f32 / total as f32;
-        let segment =
-            Rect::from_min_max(Pos2::new(left, bar.top()), Pos2::new(left + width, bar.bottom()));
-        painter.rect_filled(segment, 0.0, color);
-        left += width;
-    }
-}
-
-fn legend(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
-    ui.label(RichText::new(text).small().color(theme::MUTED));
-    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-    ui.painter().circle_filled(dot.center(), 4.0, color);
-    ui.add_space(6.0);
 }

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -5,10 +6,12 @@ use std::time::{Duration, Instant};
 use crate::clean::{self, CleanProgress, CleanReport, Outcome};
 use crate::format;
 use crate::gui;
+use crate::history::{self, History};
 use crate::plan::{analyze, Candidate, Config, Depth, Kind, Plan, Safety};
 use crate::scan::{ScanProgress, Tree, ROOT};
 use crate::snapshot;
 use crate::winfs;
+use serde_json::json;
 
 const USAGE: &str = "\
 Borght Reclaim — fast disk usage analyzer and safe clean-up for dev drives
@@ -21,12 +24,13 @@ USAGE
   reclaim clean [PATH] [--yes] [--include-review]
                                      remove everything rated safe; a dry run without --yes
   reclaim config                     print the effective configuration
+  reclaim history                    summarize recorded cleanup choices and runs
 
 OPTIONS
   --full                             walk every folder instead of replaying the change journal
   --screenshot FILE                  (window) save a PNG once the scan is shown, then exit
-  --click X,Y                        (window) click that point once a scan is shown; with
-                                     --screenshot the picture shows what the click led to
+  --click X,Y                        (window) click that point after analysis. Repeat to click
+                                     more than once, in order, before taking a screenshot
   --include-review                   (clean) also remove build output, dependencies and caches
                                      rated \"review\"; worktrees and large files stay manual
 
@@ -40,7 +44,7 @@ struct Arguments {
     include_review: bool,
     top: usize,
     screenshot: Option<PathBuf>,
-    click: Option<[f32; 2]>,
+    clicks: VecDeque<[f32; 2]>,
     export: Option<PathBuf>,
     full_scan: bool,
 }
@@ -54,7 +58,7 @@ fn parse_point(text: &str) -> Result<[f32; 2], String> {
 const EXPORT_MINIMUM_BYTES: u64 = 16 * 1024 * 1024;
 
 fn parse(arguments: &[String]) -> Result<Arguments, String> {
-    const COMMANDS: [&str; 6] = ["gui", "scan", "plan", "clean", "config", "help"];
+    const COMMANDS: [&str; 7] = ["gui", "scan", "plan", "clean", "config", "help", "history"];
     let mut parsed = Arguments {
         command: "gui".to_string(),
         path: None,
@@ -63,7 +67,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         include_review: false,
         top: 25,
         screenshot: None,
-        click: None,
+        clicks: VecDeque::new(),
         export: None,
         full_scan: false,
     };
@@ -88,7 +92,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
                 parsed.screenshot = Some(PathBuf::from(file));
             }
             "--click" => {
-                parsed.click = Some(parse_point(remaining.next().ok_or("--click needs X,Y")?)?);
+                parsed.clicks.push_back(parse_point(remaining.next().ok_or("--click needs X,Y")?)?);
             }
             "--export" => {
                 let file = remaining.next().ok_or("--export needs a file path")?;
@@ -109,6 +113,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     match arguments.command.as_str() {
         "help" => println!("{USAGE}"),
         "config" => print_config(&config)?,
+        "history" => println!("{}", history::summary()?),
         "scan" => {
             let tree = scan_with_progress(&root, arguments.full_scan)?;
             export_if_asked(&tree, &arguments)?;
@@ -118,6 +123,15 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             let tree = scan_with_progress(&root, arguments.full_scan)?;
             export_if_asked(&tree, &arguments)?;
             let plan = analyze(&tree, &config, Depth::Thorough);
+            let history = History::open("cli_plan")?;
+            history.record(
+                &root,
+                "plan_offered",
+                json!({"candidates": plan.candidates, "config": config}),
+            );
+            if let Some(error) = history.error() {
+                return Err(error);
+            }
             if arguments.json {
                 println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
             } else {
@@ -126,7 +140,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         }
         "clean" => clean_command(&root, &config, &arguments)?,
         _ => {
-            let script = gui::Script { screenshot: arguments.screenshot, click: arguments.click };
+            let script = gui::Script { screenshot: arguments.screenshot, clicks: arguments.clicks };
             gui::run(config, root, script)?
         }
     }
@@ -264,9 +278,18 @@ fn print_plan(tree: &Tree, plan: &Plan) {
 }
 
 fn clean_command(root: &Path, config: &Config, arguments: &Arguments) -> Result<(), String> {
+    let history = History::open("cli_clean")?;
     let tree = scan_with_progress(root, arguments.full_scan)?;
     let depth = if arguments.include_review { Depth::Thorough } else { Depth::Quick };
     let plan = analyze(&tree, config, depth);
+    history.record(
+        root,
+        "plan_offered",
+        json!({
+            "candidates": plan.candidates, "config": config,
+            "include_review": arguments.include_review,
+        }),
+    );
     let chosen: Vec<Candidate> = plan
         .candidates
         .iter()
@@ -276,6 +299,9 @@ fn clean_command(root: &Path, config: &Config, arguments: &Arguments) -> Result<
     print_volume(&tree);
     if chosen.is_empty() {
         println!("\nnothing rated safe to remove right now; `reclaim plan` shows why");
+        if let Some(error) = history.error() {
+            return Err(error);
+        }
         return Ok(());
     }
     let expected = plan.frees_together(&tree, |index| {
@@ -292,11 +318,16 @@ fn clean_command(root: &Path, config: &Config, arguments: &Arguments) -> Result<
         );
     }
     if !arguments.confirmed {
+        history.record(root, "dry_run", json!({"candidates": chosen}));
+        if let Some(error) = history.error() {
+            return Err(error);
+        }
         println!("\ndry run: would free about {}. Add --yes to delete.", format::bytes(expected));
         return Ok(());
     }
 
-    let progress = CleanProgress::default();
+    let progress =
+        CleanProgress { history: Some(history.start_clean(root, &chosen)), ..Default::default() };
     let report = std::thread::scope(|scope| {
         let cleaning = scope.spawn(|| clean::clean(tree.root_path(), &chosen, &progress));
         while !cleaning.is_finished() {
@@ -311,10 +342,17 @@ fn clean_command(root: &Path, config: &Config, arguments: &Arguments) -> Result<
         cleaning.join().unwrap()
     });
     print_report(&report);
+    if let Some(error) = history.error() {
+        return Err(error);
+    }
     Ok(())
 }
 
 fn is_chosen_for_bulk_clean(candidate: &Candidate, include_review: bool) -> bool {
+    if matches!(candidate.section, crate::plan::Section::NeedsLook(_) | crate::plan::Section::InUse)
+    {
+        return false;
+    }
     let bulk_reviewable =
         matches!(candidate.kind, Kind::BuildOutput | Kind::Dependencies | Kind::PackageCache);
     match candidate.safety {
