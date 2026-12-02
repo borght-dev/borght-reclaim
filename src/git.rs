@@ -2,6 +2,8 @@ use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::activity::modified_unix;
 
@@ -105,7 +107,7 @@ pub fn last_activity_unix(git_directory: &Path) -> Option<i64> {
     ["HEAD", "logs/HEAD"].iter().filter_map(|file| modified_unix(&git_directory.join(file))).max()
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorktreeState {
     pub branch: Option<String>,
     pub head: String,
@@ -181,36 +183,93 @@ struct MergedPullRequest {
     head_ref_oid: String,
 }
 
-/// Branch name and head commit of recently merged pull requests, mapped to the PR number.
-/// A squash merge leaves the branch's commits on no remote ref, so this is the only proof
-/// that such a worktree's work has landed. Empty when `gh` is missing or not signed in.
-pub fn merged_pull_requests(repository: &Path) -> MergedPullRequests {
-    list_merged_pull_requests(repository, &["--limit", "300"])
+/// Queries only the branches under inspection, including squash merges with no remote ref.
+pub fn merged_pull_requests(repository: &Path, branches: &[&str]) -> MergedPullRequests {
+    merged_pull_requests_with(branches, |query| {
+        cached_pull_request_query(repository, query, || {
+            succeeded(
+                Command::new("gh")
+                    .current_dir(repository)
+                    .args(["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}"])
+                    .arg("-f")
+                    .arg(format!("query={query}"))
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()?,
+            )
+        })
+    })
 }
 
-/// For a branch whose merge is older than the recent list reaches back.
-pub fn merged_pull_request_of(repository: &Path, branch: &str, head: &str) -> Option<u64> {
-    list_merged_pull_requests(repository, &["--limit", "5", "--head", branch])
-        .get(&(branch.to_string(), head.to_string()))
-        .copied()
+type PullRequestQueryCache = std::collections::HashMap<(PathBuf, String), (Instant, String)>;
+
+fn cached_pull_request_query(
+    repository: &Path,
+    query: &str,
+    fetch: impl FnOnce() -> io::Result<String>,
+) -> io::Result<String> {
+    static CACHE: OnceLock<Mutex<PullRequestQueryCache>> = OnceLock::new();
+    const MAX_AGE: Duration = Duration::from_secs(5 * 60);
+    let cache = CACHE.get_or_init(Mutex::default);
+    let key = (repository.to_path_buf(), query.to_string());
+    if let Ok(mut entries) = cache.lock() {
+        entries.retain(|_, (saved, _)| saved.elapsed() < MAX_AGE);
+        if let Some((_, json)) = entries.get(&key) {
+            return Ok(json.clone());
+        }
+    }
+    let json = fetch()?;
+    if let Ok(response) = serde_json::from_str::<serde_json::Value>(&json) {
+        if response.get("errors").is_none() && response["data"]["repository"].is_object() {
+            if let Ok(mut entries) = cache.lock() {
+                entries.insert(key, (Instant::now(), json.clone()));
+            }
+        }
+    }
+    Ok(json)
 }
 
-fn list_merged_pull_requests(repository: &Path, filter: &[&str]) -> MergedPullRequests {
-    let listed = Command::new("gh")
-        .current_dir(repository)
-        .args(["pr", "list", "--state", "merged"])
-        .args(filter)
-        .args(["--json", "number,headRefName,headRefOid"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(json) = listed.and_then(succeeded) else {
-        return Default::default();
-    };
-    serde_json::from_str::<Vec<MergedPullRequest>>(&json)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|merged| ((merged.head_ref_name, merged.head_ref_oid), merged.number))
-        .collect()
+fn merged_pull_requests_with(
+    branches: &[&str],
+    mut fetch: impl FnMut(&str) -> io::Result<String>,
+) -> MergedPullRequests {
+    let branches: std::collections::BTreeSet<_> = branches.iter().copied().collect();
+    let branches: Vec<_> = branches.into_iter().collect();
+    let mut merged = MergedPullRequests::new();
+    for batch in branches.chunks(20) {
+        let fields: String = batch
+            .iter()
+            .enumerate()
+            .map(|(index, branch)| {
+                let branch = serde_json::to_string(branch).expect("branch serializes as a string");
+                format!(
+                    "b{index}:pullRequests(headRefName:{branch},states:MERGED,last:100){{nodes{{number headRefName headRefOid}}}}"
+                )
+            })
+            .collect();
+        let query = format!(
+            "query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}"
+        );
+        let Ok(json) = fetch(&query) else { continue };
+        let Ok(response) = serde_json::from_str::<serde_json::Value>(&json) else { continue };
+        // Partial GraphQL responses are not proof of a completed lookup.
+        if response.get("errors").is_some() {
+            continue;
+        }
+        let Some(repository) = response["data"]["repository"].as_object() else { continue };
+        for connection in repository.values() {
+            let Ok(pulls) =
+                serde_json::from_value::<Vec<MergedPullRequest>>(connection["nodes"].clone())
+            else {
+                continue;
+            };
+            merged.extend(
+                pulls
+                    .into_iter()
+                    .map(|pull| ((pull.head_ref_name, pull.head_ref_oid), pull.number)),
+            );
+        }
+    }
+    merged
 }
 
 pub fn inspect_worktree(worktree: &Path) -> io::Result<WorktreeState> {
@@ -429,6 +488,43 @@ pub fn ignored_untracked(workspace: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+pub struct WorktreeLock<'a> {
+    repository: &'a Path,
+    worktree: &'a Path,
+    held: bool,
+}
+
+impl WorktreeLock<'_> {
+    pub fn release(mut self) -> io::Result<()> {
+        self.unlock()?;
+        self.held = false;
+        Ok(())
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        succeeded(git(self.repository).args(["worktree", "unlock"]).arg(self.worktree).output()?)
+            .map(|_| ())
+    }
+}
+
+impl Drop for WorktreeLock<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = self.unlock();
+        }
+    }
+}
+
+pub fn lock_worktree<'a>(repository: &'a Path, worktree: &'a Path) -> io::Result<WorktreeLock<'a>> {
+    succeeded(
+        git(repository)
+            .args(["worktree", "lock", "--reason", "Reclaim cleanup in progress"])
+            .arg(worktree)
+            .output()?,
+    )?;
+    Ok(WorktreeLock { repository, worktree, held: true })
+}
+
 /// Git refuses any worktree with submodules unless forced, and a single force skips its own
 /// clean check while still refusing a locked worktree. So `with_submodules` must only be passed
 /// right after [`inspect_worktree`] found no local changes, submodule work included.
@@ -448,6 +544,72 @@ pub fn remove_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_pr_queries_reuse_successes_but_retry_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let json = r#"{"data":{"repository":{}}}"#;
+        assert!(cached_pull_request_query(root.path(), "query", || Err(io::Error::other(
+            "offline"
+        )))
+        .is_err());
+        assert_eq!(
+            cached_pull_request_query(root.path(), "query", || Ok(json.into())).unwrap(),
+            json
+        );
+        assert_eq!(
+            cached_pull_request_query(root.path(), "query", || panic!(
+                "cached query must not launch gh"
+            ))
+            .unwrap(),
+            json
+        );
+        cached_pull_request_query(root.path(), "changed branches", || Ok(json.into())).unwrap();
+        let partial = r#"{"errors":[{"message":"denied"}]}"#;
+        cached_pull_request_query(root.path(), "retry", || Ok(partial.into())).unwrap();
+        assert_eq!(
+            cached_pull_request_query(root.path(), "retry", || Ok(json.into())).unwrap(),
+            json
+        );
+    }
+
+    #[test]
+    fn merged_pr_lookups_batch_and_deduplicate_branches() {
+        let names: Vec<_> = (0..45).map(|index| format!("feature/{index}")).collect();
+        let mut branches: Vec<_> = names.iter().map(String::as_str).collect();
+        branches.extend(["feature/0", "feature/1"]);
+        let mut calls = 0;
+        merged_pull_requests_with(&branches, |query| {
+            calls += 1;
+            assert!(query.matches("pullRequests(").count() <= 20);
+            Ok(r#"{"data":{"repository":{}}}"#.into())
+        });
+        assert_eq!(calls, 3, "45 branches need three requests, regardless of duplicates");
+        merged_pull_requests_with(&[], |_| panic!("no branches must make no requests"));
+    }
+
+    #[test]
+    fn merged_pr_proof_requires_the_exact_branch_and_commit() {
+        let merged = merged_pull_requests_with(&["feature/one"], |_| {
+            Ok(r#"{"data":{"repository":{"b0":{"nodes":[{"number":42,"headRefName":"feature/one","headRefOid":"abc"}]}}}}"#.into())
+        });
+        assert_eq!(merged.get(&("feature/one".into(), "abc".into())), Some(&42));
+        assert!(!merged.contains_key(&("feature/one".into(), "newer".into())));
+        assert!(!merged.contains_key(&("feature/two".into(), "abc".into())));
+    }
+
+    #[test]
+    fn failed_or_partial_pr_queries_supply_no_proof() {
+        for response in [
+            "not json",
+            r#"{"data":{"repository":null}}"#,
+            r#"{"errors":[{"message":"denied"}],"data":{"repository":{"b0":{"nodes":[{"number":42,"headRefName":"feature/one","headRefOid":"abc"}]}}}}"#,
+        ] {
+            assert!(merged_pull_requests_with(&["feature/one"], |_| Ok(response.into())).is_empty());
+        }
+        assert!(merged_pull_requests_with(&["feature/one"], |_| Err(io::Error::other("offline")))
+            .is_empty());
+    }
 
     #[test]
     fn clean_pushed_branch_has_no_blocker() {

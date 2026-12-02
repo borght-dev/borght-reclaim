@@ -48,7 +48,9 @@ impl CleanReport {
 
 #[derive(Default)]
 pub struct CleanProgress {
+    pub history: Option<crate::history::Run>,
     pub finished_targets: AtomicUsize,
+    pub removed_entries: AtomicUsize,
     pub total_targets: AtomicUsize,
     pub current: Mutex<String>,
     pub cancelled: AtomicBool,
@@ -69,7 +71,11 @@ pub fn clean(scan_root: &Path, candidates: &[Candidate], progress: &CleanProgres
         candidates.iter().flat_map(|candidate| cleaner.clean_candidate(candidate)).collect();
 
     let free_bytes_after = winfs::volume_space(scan_root).map_or(0, |space| space.free_bytes);
-    CleanReport { results, free_bytes_before, free_bytes_after }
+    let report = CleanReport { results, free_bytes_before, free_bytes_after };
+    if let Some(run) = &progress.history {
+        run.finish(&report, progress.cancelled.load(Ordering::Relaxed));
+    }
+    report
 }
 
 struct Cleaner<'a> {
@@ -140,7 +146,11 @@ impl Cleaner<'_> {
                     handle(&target.path)
                 };
                 self.progress.finished_targets.fetch_add(1, Ordering::Relaxed);
-                TargetResult { path: target.path.clone(), outcome }
+                let result = TargetResult { path: target.path.clone(), outcome };
+                if let Some(run) = &self.progress.history {
+                    run.target(&result);
+                }
+                result
             })
             .collect()
     }
@@ -159,13 +169,19 @@ impl Cleaner<'_> {
         };
         if !winfs::is_directory(attributes) {
             return match winfs::delete_file(&wide) {
-                Ok(()) => Outcome::Removed,
+                Ok(()) => {
+                    self.progress.removed_entries.fetch_add(1, Ordering::Relaxed);
+                    Outcome::Removed
+                }
                 Err(error) => Outcome::Skipped(format!("in use ({error})")),
             };
         }
         if winfs::is_link(attributes) {
             return match winfs::remove_directory(&wide) {
-                Ok(()) => Outcome::Removed,
+                Ok(()) => {
+                    self.progress.removed_entries.fetch_add(1, Ordering::Relaxed);
+                    Outcome::Removed
+                }
                 Err(error) => Outcome::Failed(error.to_string()),
             };
         }
@@ -189,7 +205,7 @@ impl Cleaner<'_> {
                 return Outcome::Skipped(format!("in use ({error})"));
             }
         }
-        match delete_tree(&wide_trash) {
+        match delete_tree(&wide_trash, self.progress) {
             0 => Outcome::Removed,
             failures => Outcome::Failed(format!(
                 "{failures} entries could not be deleted; the rest is left at {}",
@@ -217,12 +233,18 @@ impl Cleaner<'_> {
         &self,
         repository: &Path,
         worktree: &Path,
-        regenerable: &[PathBuf],
+        _regenerable: &[PathBuf],
         verified_head: &str,
     ) -> Outcome {
         if let Err(refusal) = deletable_within(self.scan_root, worktree) {
             return Outcome::Skipped(refusal);
         }
+        let lock = match git::lock_worktree(repository, worktree) {
+            Ok(lock) => lock,
+            Err(error) => {
+                return Outcome::Skipped(format!("git could not reserve the worktree: {error}"))
+            }
+        };
         let state = match git::inspect_worktree(worktree) {
             Err(error) => return Outcome::Failed(format!("git could not inspect it: {error}")),
             Ok(state) => state,
@@ -233,14 +255,30 @@ impl Cleaner<'_> {
         if state.head != verified_head {
             return Outcome::Skipped("it has new commits since the analysis".to_string());
         }
-        for generated in regenerable {
-            if let Outcome::Skipped(reason) | Outcome::Failed(reason) = self.remove(generated) {
-                if reason != "already gone" {
-                    return Outcome::Skipped(format!("{}: {reason}", generated.display()));
-                }
-            }
+        let contents = match std::fs::read_dir(worktree).and_then(|entries| {
+            entries.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<Vec<_>>>()
+        }) {
+            Ok(contents) => contents,
+            Err(error) => return Outcome::Failed(format!("could not list the worktree: {error}")),
+        };
+        // Keep the checkout registered and discoverable if any contents survive deletion.
+        let failures: Vec<_> = contents
+            .par_iter()
+            .filter(|path| path.file_name().is_some_and(|name| !name.eq_ignore_ascii_case(".git")))
+            .filter_map(|path| match self.remove(path) {
+                Outcome::Removed => None,
+                outcome => Some(format!("{}: {outcome:?}", path.display())),
+            })
+            .collect();
+        if !failures.is_empty() {
+            return Outcome::Failed(format!("worktree contents remain: {}", failures.join("; ")));
         }
-        match git::remove_worktree(repository, worktree, state.has_submodules) {
+        if let Err(error) = lock.release() {
+            return Outcome::Failed(format!("could not release the worktree lock: {error}"));
+        }
+        // Tracked files have been removed by us after verification, so Git's final
+        // clean check must be skipped. A single force still respects worktree locks.
+        match git::remove_worktree(repository, worktree, true) {
             Ok(()) => Outcome::Removed,
             Err(error) => Outcome::Failed(format!("git worktree remove: {error}")),
         }
@@ -296,7 +334,7 @@ fn list_children(directory: &WidePath) -> io::Result<Vec<Child>> {
 }
 
 /// Deletes in parallel, never following junctions or symlinks. Returns how many entries survived.
-fn delete_tree(directory: &WidePath) -> u64 {
+fn delete_tree(directory: &WidePath, progress: &CleanProgress) -> u64 {
     let Ok(children) = list_children(directory) else {
         return 1;
     };
@@ -304,12 +342,21 @@ fn delete_tree(directory: &WidePath) -> u64 {
         .par_iter()
         .with_min_len(8)
         .map(|child| match child {
-            Child::File(path) => u64::from(winfs::delete_file(path).is_err()),
-            Child::Link(path) => u64::from(winfs::remove_directory(path).is_err()),
-            Child::Directory(path) => delete_tree(path),
+            Child::File(path) => count_deletion(winfs::delete_file(path), progress),
+            Child::Link(path) => count_deletion(winfs::remove_directory(path), progress),
+            Child::Directory(path) => delete_tree(path, progress),
         })
         .sum();
-    surviving + u64::from(winfs::remove_directory(directory).is_err())
+    surviving + count_deletion(winfs::remove_directory(directory), progress)
+}
+
+fn count_deletion(result: io::Result<()>, progress: &CleanProgress) -> u64 {
+    if result.is_ok() {
+        progress.removed_entries.fetch_add(1, Ordering::Relaxed);
+        0
+    } else {
+        1
+    }
 }
 
 fn linked_file_count(directory: &WidePath) -> io::Result<u64> {
@@ -393,6 +440,161 @@ mod tests {
             .into_iter()
             .map(|result| result.outcome)
             .collect()
+    }
+
+    fn run_git(directory: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(["-c", "protocol.file.allow=always"])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    fn worktree_fixture(root: &Path) -> (PathBuf, PathBuf, Candidate) {
+        let repository = root.join("repo");
+        fs::create_dir(&repository).unwrap();
+        run_git(&repository, &["init", "--quiet", "--initial-branch=main"]);
+        run_git(&repository, &["config", "core.fsmonitor", "false"]);
+        write(&repository.join("src/readme.md"), "committed work");
+        write(&repository.join(".gitignore"), "node_modules/\n");
+        run_git(&repository, &["add", "."]);
+        run_git(&repository, &["commit", "--quiet", "-m", "initial"]);
+        let worktree = root.join("checkout");
+        run_git(
+            &repository,
+            &["worktree", "add", "--quiet", "-b", "feature", worktree.to_str().unwrap()],
+        );
+        let head = git::inspect_worktree(&worktree).unwrap().head;
+        let mut item = candidate(
+            Action::RemoveWorktree {
+                repository: repository.clone(),
+                regenerable: Vec::new(),
+                verified_head: head,
+            },
+            std::slice::from_ref(&worktree),
+        );
+        item.safety = Safety::Review;
+        (repository, worktree, item)
+    }
+
+    #[test]
+    fn worktree_files_use_parallel_deletion_and_report_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let (repository, worktree, item) = worktree_fixture(root.path());
+        let progress = CleanProgress::default();
+        let report = clean(root.path(), &[item], &progress);
+        assert_eq!(report.results[0].outcome, Outcome::Removed);
+        assert!(!worktree.exists());
+        assert!(repository.join("src/readme.md").exists());
+        assert!(
+            progress.removed_entries.load(Ordering::Relaxed) > 0,
+            "worktree contents must use the progress-reporting native deleter"
+        );
+        let listed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&listed.stdout).contains("checkout"));
+    }
+
+    #[test]
+    fn locked_or_dirty_worktrees_are_left_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let (repository, worktree, item) = worktree_fixture(root.path());
+        run_git(&repository, &["worktree", "lock", worktree.to_str().unwrap()]);
+        let result = outcomes(root.path(), item.clone());
+        assert!(!matches!(result[0], Outcome::Removed));
+        assert!(worktree.join("src/readme.md").exists());
+        run_git(&repository, &["worktree", "unlock", worktree.to_str().unwrap()]);
+        write(&worktree.join("src/readme.md"), "uncommitted edits");
+        assert!(matches!(outcomes(root.path(), item)[0], Outcome::Skipped(_)));
+        assert_eq!(
+            fs::read_to_string(worktree.join("src/readme.md")).unwrap(),
+            "uncommitted edits"
+        );
+    }
+
+    #[test]
+    fn failed_worktree_deletion_keeps_registration_and_releases_our_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let (repository, worktree, item) = worktree_fixture(root.path());
+        let held = fs::File::open(worktree.join("src/readme.md")).unwrap();
+        let result = outcomes(root.path(), item);
+        assert!(matches!(result[0], Outcome::Failed(_)));
+        assert!(worktree.join(".git").exists());
+        assert_eq!(fs::read_to_string(worktree.join("src/readme.md")).unwrap(), "committed work");
+        run_git(&repository, &["worktree", "lock", worktree.to_str().unwrap()]);
+        run_git(&repository, &["worktree", "unlock", worktree.to_str().unwrap()]);
+        drop(held);
+    }
+
+    #[test]
+    fn worktree_with_new_commits_is_left_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, worktree, item) = worktree_fixture(root.path());
+        write(&worktree.join("new.md"), "new work");
+        run_git(&worktree, &["add", "."]);
+        run_git(&worktree, &["commit", "--quiet", "-m", "new work"]);
+        assert!(matches!(outcomes(root.path(), item)[0], Outcome::Skipped(_)));
+        assert_eq!(fs::read_to_string(worktree.join("new.md")).unwrap(), "new work");
+    }
+
+    #[test]
+    fn parallel_worktree_deletion_preserves_junction_targets_and_other_branches() {
+        let root = tempfile::tempdir().unwrap();
+        let (repository, worktree, item) = worktree_fixture(root.path());
+        let precious = root.path().join("precious");
+        write(&precious.join("keep.md"), "keep");
+        make_junction(&worktree.join("node_modules"), &precious);
+        assert_eq!(outcomes(root.path(), item), [Outcome::Removed]);
+        assert_eq!(fs::read_to_string(precious.join("keep.md")).unwrap(), "keep");
+        run_git(&repository, &["rev-parse", "--verify", "feature"]);
+    }
+
+    #[test]
+    fn native_worktree_cleanup_rechecks_submodule_work_and_removes_its_store() {
+        let root = tempfile::tempdir().unwrap();
+        let (repository, worktree, mut item) = worktree_fixture(root.path());
+        let library = root.path().join("library");
+        fs::create_dir(&library).unwrap();
+        run_git(&library, &["init", "--quiet"]);
+        run_git(&library, &["config", "core.fsmonitor", "false"]);
+        write(&library.join("lib.md"), "library");
+        run_git(&library, &["add", "."]);
+        run_git(&library, &["commit", "--quiet", "-m", "library"]);
+        run_git(
+            &repository,
+            &["submodule", "add", "--quiet", library.to_str().unwrap(), "vendor/lib"],
+        );
+        run_git(&repository, &["commit", "--quiet", "-am", "submodule"]);
+        run_git(&worktree, &["merge", "--quiet", "--ff-only", "main"]);
+        run_git(&worktree, &["submodule", "update", "--init", "--quiet"]);
+        let state = git::inspect_worktree(&worktree).unwrap();
+        assert!(state.has_submodules);
+        let location = git::locate(&worktree).unwrap();
+        if let Action::RemoveWorktree { verified_head, .. } = &mut item.action {
+            *verified_head = state.head;
+        }
+        write(&worktree.join("vendor/lib/draft.md"), "unsaved work");
+        assert!(matches!(outcomes(root.path(), item.clone())[0], Outcome::Skipped(_)));
+        assert!(worktree.join("vendor/lib/draft.md").exists());
+        fs::remove_file(worktree.join("vendor/lib/draft.md")).unwrap();
+        assert_eq!(outcomes(root.path(), item), [Outcome::Removed]);
+        assert!(!location.git_directory.exists());
+        assert!(repository.join("vendor/lib/lib.md").exists());
     }
 
     #[test]

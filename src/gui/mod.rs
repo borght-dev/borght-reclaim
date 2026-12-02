@@ -16,11 +16,13 @@ use eframe::egui::{self, Align, Layout, Pos2, Rect, RichText, Sense};
 
 use crate::clean::{self, CleanProgress, CleanReport, Outcome};
 use crate::format;
+use crate::history::History;
 use crate::plan::{self, Action, Candidate, Config, Depth, Kind, Plan, Safety, Target};
 use crate::scan::{NodeId, ScanProgress, Tree, ROOT};
 use crate::snapshot;
 use crate::winfs::{self, VolumeSpace};
 use plan_view::{Activity, PlanView};
+use serde_json::json;
 use theme::Ratings;
 use tree_view::TreeView;
 use treemap_view::TreemapView;
@@ -33,6 +35,7 @@ pub enum Intent {
     Zoom(NodeId),
     Delete(NodeId),
     Clean(Vec<usize>),
+    SelectionChanged(usize, bool),
 }
 
 /// Drives the window without a person: an optional click once a scan is shown, then a
@@ -44,6 +47,7 @@ pub struct Script {
 }
 
 pub fn run(config: Config, root: PathBuf, script: Script) -> Result<(), String> {
+    let history = History::open("gui")?;
     detach_console_when_launched_alone();
     let root = std::path::absolute(&root).map_err(|error| error.to_string())?;
     let options = eframe::NativeOptions {
@@ -59,7 +63,7 @@ pub fn run(config: Config, root: PathBuf, script: Script) -> Result<(), String> 
         options,
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx);
-            Ok(Box::new(App::new(creation.egui_ctx.clone(), config, root, script)))
+            Ok(Box::new(App::new(creation.egui_ctx.clone(), config, root, script, history)))
         }),
     )
     .map_err(|error| error.to_string())
@@ -127,6 +131,7 @@ struct Cleaning {
 }
 
 struct App {
+    history: History,
     context: egui::Context,
     config: Config,
     root: PathBuf,
@@ -162,9 +167,16 @@ struct App {
 }
 
 impl App {
-    fn new(context: egui::Context, config: Config, root: PathBuf, script: Script) -> Self {
+    fn new(
+        context: egui::Context,
+        config: Config,
+        root: PathBuf,
+        script: Script,
+        history: History,
+    ) -> Self {
         let logo = brand::logo(&context);
         let mut app = Self {
+            history,
             context,
             config,
             volume: None,
@@ -275,7 +287,10 @@ impl App {
     }
 
     fn start_clean(&mut self, candidates: Vec<Candidate>) {
-        let progress = Arc::new(CleanProgress::default());
+        let progress = Arc::new(CleanProgress {
+            history: Some(self.history.start_clean(&self.root, &candidates)),
+            ..Default::default()
+        });
         let (sender, finished) = mpsc::channel();
         let (root, context, shared_progress, chosen) =
             (self.root.clone(), self.context.clone(), Arc::clone(&progress), candidates.clone());
@@ -317,6 +332,15 @@ impl App {
 
     fn adopt_plan(&mut self, plan: Plan) {
         self.plan_view.adopt(&self.plan, &plan);
+        self.history.record(
+            &self.root,
+            "plan_offered",
+            json!({
+                "candidates": plan.candidates,
+                "selected": self.plan_view.selection(),
+                "config": self.config,
+            }),
+        );
         self.plan = plan;
         self.rate_targets();
     }
@@ -432,14 +456,38 @@ impl App {
                 Intent::Zoom(node) => self.treemap_view.set_zoom(node),
                 Intent::Delete(node) => {
                     self.awaiting_confirmation = Some(vec![manual_candidate(&tree, node)]);
+                    self.record_request("manual");
                 }
                 Intent::Clean(chosen) => {
                     let candidates =
                         chosen.iter().map(|&index| self.plan.candidates[index].clone());
                     self.awaiting_confirmation = Some(candidates.collect());
+                    self.record_request("plan");
+                }
+                Intent::SelectionChanged(index, selected) => {
+                    self.history.record(
+                        &self.root,
+                        "selection_changed",
+                        json!({
+                            "candidate": self.plan.candidates[index], "selected": selected,
+                        }),
+                    );
                 }
             }
         }
+    }
+
+    fn record_request(&self, origin: &str) {
+        self.history.record(
+            &self.root,
+            "clean_requested",
+            json!({
+                "origin": origin,
+                "candidates": self.awaiting_confirmation,
+                "offered": self.plan.candidates,
+                "selected": self.plan_view.selection(),
+            }),
+        );
     }
 
     fn show_header(&mut self, context: &egui::Context) {
@@ -472,6 +520,9 @@ impl App {
                     self.show_scan_status(ui);
                 });
             });
+            if let Some(error) = self.history.error() {
+                ui.add(egui::Label::new(RichText::new(error).color(theme::DANGER)).wrap());
+            }
             ui.add_space(6.0);
             if let Some(volume) = self.volume {
                 show_volume(ui, volume, &self.plan);
@@ -629,7 +680,16 @@ impl App {
                 let candidates = self.awaiting_confirmation.take().unwrap();
                 self.start_clean(candidates);
             }
-            Some(false) => self.awaiting_confirmation = None,
+            Some(false) => {
+                self.history.record(
+                    &self.root,
+                    "confirmation_cancelled",
+                    json!({
+                        "candidates": self.awaiting_confirmation,
+                    }),
+                );
+                self.awaiting_confirmation = None;
+            }
             None => {}
         }
     }

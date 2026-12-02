@@ -4,6 +4,7 @@ mod cli;
 mod format;
 mod git;
 mod gui;
+mod history;
 mod index;
 mod journal;
 mod plan;

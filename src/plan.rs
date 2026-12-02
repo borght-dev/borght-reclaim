@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -781,6 +781,15 @@ impl Builder<'_> {
         workspaces: &[Workspace],
         activities: &[WorkspaceActivity],
     ) -> Vec<Candidate> {
+        self.worktree_candidates_with(workspaces, activities, git::merged_pull_requests)
+    }
+
+    fn worktree_candidates_with(
+        &self,
+        workspaces: &[Workspace],
+        activities: &[WorkspaceActivity],
+        lookup: impl Fn(&Path, &[&str]) -> MergedPullRequests + Sync,
+    ) -> Vec<Candidate> {
         if self.environment.depth == Depth::Quick {
             return Vec::new();
         }
@@ -798,17 +807,32 @@ impl Builder<'_> {
             })
             .collect();
 
-        let repositories: BTreeSet<&Path> = quiet
-            .iter()
-            .filter_map(|(workspace, _)| match &workspace.link {
-                Some(WorkspaceLink::LinkedWorktree { repository }) => Some(repository.as_path()),
-                _ => None,
+        let inspected: HashMap<&Path, _> = quiet
+            .par_iter()
+            .filter(|(workspace, _)| {
+                matches!(workspace.link, Some(WorkspaceLink::LinkedWorktree { .. }))
+            })
+            .map(|(workspace, _)| {
+                (workspace.path.as_path(), git::inspect_worktree(&workspace.path))
             })
             .collect();
-        let merged_by_repository: HashMap<&Path, MergedPullRequests> = repositories
+        let mut branches_by_repository: BTreeMap<&Path, Vec<&str>> = BTreeMap::new();
+        for (workspace, _) in &quiet {
+            let Some(WorkspaceLink::LinkedWorktree { repository }) = &workspace.link else {
+                continue;
+            };
+            let Some(Ok(state)) = inspected.get(workspace.path.as_path()) else { continue };
+            if state.local_changes().is_none() {
+                if let Some(branch) = state.branch.as_deref() {
+                    branches_by_repository.entry(repository).or_default().push(branch);
+                }
+            }
+        }
+        let merged_by_repository: HashMap<&Path, MergedPullRequests> = branches_by_repository
             .into_par_iter()
-            .map(|repository| (repository, git::merged_pull_requests(repository)))
+            .map(|(repository, branches)| (repository, lookup(repository, &branches)))
             .collect();
+        let no_merges = MergedPullRequests::new();
 
         let long_idle = self.config.worktree_idle_days * SECONDS_PER_DAY;
         quiet
@@ -819,7 +843,8 @@ impl Builder<'_> {
                         workspace,
                         repository,
                         idle_seconds,
-                        &merged_by_repository[repository.as_path()],
+                        inspected[workspace.path.as_path()].as_ref(),
+                        merged_by_repository.get(repository.as_path()).unwrap_or(&no_merges),
                     ),
                 None if workspace.is_worktree_slot && idle_seconds >= long_idle => {
                     Some(self.orphaned_worktree_candidate(workspace, idle_seconds))
@@ -838,6 +863,7 @@ impl Builder<'_> {
         workspace: &Workspace,
         repository: &Path,
         idle_seconds: i64,
+        inspected: Result<&WorktreeState, &std::io::Error>,
         merged: &MergedPullRequests,
     ) -> Option<Candidate> {
         let idle_text = format::age(idle_seconds);
@@ -845,18 +871,16 @@ impl Builder<'_> {
         // An agent between steps leaves no process behind; hours of silence are the only sign
         // from here that its thread is done with the checkout.
         let has_settled = idle_seconds >= self.config.build_output_idle_hours * SECONDS_PER_HOUR;
-        let mut inspected = git::inspect_worktree(&workspace.path);
-        if let Ok(state) = &mut inspected {
-            let branch = state.branch.clone().unwrap_or_default();
-            state.merged_pull_request = merged.get(&(branch.clone(), state.head.clone())).copied();
-            let may_be_an_older_merge = state.merged_pull_request.is_none()
-                && state.safekeeping() != Safekeeping::Pushed
-                && !branch.is_empty();
-            if may_be_an_older_merge {
-                state.merged_pull_request =
-                    git::merged_pull_request_of(repository, &branch, &state.head);
+        let inspected = inspected.map(|state| {
+            let mut state = state.clone();
+            if state.local_changes().is_none() {
+                if let Some(branch) = &state.branch {
+                    state.merged_pull_request =
+                        merged.get(&(branch.clone(), state.head.clone())).copied();
+                }
             }
-        }
+            state
+        });
         let (safety, reason) = match &inspected {
             Err(error) if is_long_idle => {
                 (Safety::Blocked, format!("git could not inspect it: {error}"))
@@ -1427,6 +1451,68 @@ mod tests {
             .targets
             .iter()
             .all(|target| { target.path.ends_with("bin") || target.path.ends_with("obj") }));
+    }
+
+    #[test]
+    fn dirty_worktrees_skip_github_and_clean_ones_use_batched_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repo");
+        fs::create_dir(&repository).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        run(&["init", "--quiet"]);
+        write(&repository.join("readme.md"));
+        run(&["add", "."]);
+        run(&["commit", "--quiet", "-m", "initial"]);
+        let worktree = root.path().join("worktree");
+        run(&["worktree", "add", "--quiet", "-b", "feature", worktree.to_str().unwrap()]);
+        for dirty in [true, false] {
+            fs::write(
+                worktree.join("readme.md"),
+                if dirty { vec![2u8; 8192] } else { vec![1u8; 8192] },
+            )
+            .unwrap();
+            let tree = scan(root.path(), &ScanProgress::default()).unwrap();
+            let config = Config::default();
+            let processes = ProcessSnapshot::default();
+            let sessions = AgentSessions::none();
+            let environment = Environment {
+                processes: &processes,
+                sessions: &sessions,
+                now_unix: crate::winfs::unix_seconds_now() + 30 * DAY as i64,
+                depth: Depth::Thorough,
+            };
+            let mut discovery = Discovery::new(&tree, &config);
+            discovery.run();
+            let activities = workspace_activities(&tree, &discovery.workspaces, &environment);
+            let builder = Builder { tree: &tree, config: &config, environment: &environment };
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let candidates = builder.worktree_candidates_with(
+                &discovery.workspaces,
+                &activities,
+                |_, branches| {
+                    assert!(!dirty, "dirty worktrees must not wait for GitHub");
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(branches, &["feature"]);
+                    let state = git::inspect_worktree(&worktree).unwrap();
+                    MergedPullRequests::from([(("feature".into(), state.head), 42)])
+                },
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), usize::from(!dirty));
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].safety, if dirty { Safety::Blocked } else { Safety::Review });
+            if !dirty {
+                assert!(candidates[0].reason.contains("PR #42 merged at this exact commit"));
+            }
+        }
     }
 
     #[test]

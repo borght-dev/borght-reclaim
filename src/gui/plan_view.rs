@@ -59,6 +59,10 @@ impl PlanView {
         self.selected.retain(|_| kept.next().unwrap_or(true));
     }
 
+    pub fn selection(&self) -> &[bool] {
+        &self.selected
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -69,6 +73,7 @@ impl PlanView {
     ) -> Vec<Intent> {
         let mut intents = Vec::new();
         self.selected.resize(plan.candidates.len(), false);
+        let previous_selection = self.selected.clone();
 
         show_totals(ui, plan);
         ui.add_space(4.0);
@@ -120,6 +125,12 @@ impl PlanView {
                 self.show_section(ui, plan, safety, &mut intents);
             }
         });
+        for (index, (&before, &after)) in previous_selection.iter().zip(&self.selected).enumerate()
+        {
+            if before != after {
+                intents.push(Intent::SelectionChanged(index, after));
+            }
+        }
         intents
     }
 
@@ -302,6 +313,15 @@ fn show_progress(ui: &mut Ui, progress: &CleanProgress) {
         .text(format!("deleting {finished} of {total}"))
         .fill(theme::SAFE.gamma_multiply(0.6));
     ui.add(bar);
+    ui.horizontal(|ui| {
+        ui.spinner();
+        let entries = progress.removed_entries.load(Ordering::Relaxed);
+        ui.label(
+            RichText::new(format!("{entries} files and folders removed"))
+                .small()
+                .color(theme::MUTED),
+        );
+    });
     let current = progress.current.lock().unwrap().clone();
     ui.add(egui::Label::new(RichText::new(current).small().color(theme::MUTED)).truncate());
     if ui.small_button("stop after this item").clicked() {
