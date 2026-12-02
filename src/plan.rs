@@ -83,7 +83,6 @@ impl Config {
         serde_json::from_str(&json).map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    #[allow(dead_code)] // Called by the decision list.
     pub fn stop_offering(group: KeptGroup) -> Result<(), String> {
         let path = Self::file_path().ok_or("USERPROFILE is missing")?;
         stop_offering_at(&path, group).map_err(|error| format!("{}: {error}", path.display()))
@@ -141,18 +140,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
-        Kind::BuildOutput,
-        Kind::Dependencies,
-        Kind::PackageCache,
-        Kind::Scratch,
-        Kind::RecycleBin,
-        Kind::Worktree,
-        Kind::GlobalPackage,
-        Kind::StaleFolder,
-        Kind::LargeFile,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             Kind::BuildOutput => "Build output",
@@ -343,7 +330,6 @@ impl Plan {
     }
 
     /// Keep the underlying candidates available for CLI cleanup and the worktree's build-only choice.
-    #[allow(dead_code)] // Called by the decision list.
     pub fn folded_into_worktree(&self, tree: &Tree, index: usize) -> Option<usize> {
         let candidate = &self.candidates[index];
         if !matches!(candidate.kind, Kind::BuildOutput | Kind::Dependencies) {
@@ -356,7 +342,6 @@ impl Plan {
         })
     }
 
-    #[allow(dead_code)] // Called by the decision list.
     pub fn worktree_build_output(&self, tree: &Tree, worktree_index: usize) -> (Vec<usize>, u64) {
         let indices: Vec<_> = (0..self.candidates.len())
             .filter(|&index| {
@@ -1097,6 +1082,8 @@ impl Builder<'_> {
     ) -> Option<Candidate> {
         let is_long_idle = idle_seconds >= self.config.worktree_idle_days * SECONDS_PER_DAY;
         let (state, proof, section, ticked, reason) = match inspected {
+            // Removed by someone else while the plan was made: nothing left to offer.
+            Err(_) if !workspace.path.exists() => return None,
             Err(error) if is_long_idle => (
                 None,
                 None,

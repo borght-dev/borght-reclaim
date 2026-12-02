@@ -26,6 +26,17 @@ pub struct Cleanup {
     pub skipped: usize,
     pub failed: usize,
     pub stopped: usize,
+    pub first_skipped: Option<CleanupTarget>,
+    pub first_failed: Option<CleanupTarget>,
+    pub finished_targets: usize,
+    pub total_targets: usize,
+    pub interrupted: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CleanupTarget {
+    pub path: PathBuf,
+    pub error: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -156,7 +167,6 @@ impl History {
         Run { history: self.clone(), root: root.to_path_buf(), id }
     }
 
-    #[allow(dead_code)] // Called by the decision list.
     pub fn recent_cleanups(&self, limit: usize) -> rusqlite::Result<RecentCleanups> {
         let store = self.inner.lock().unwrap();
         let (since_ms, total_freed_bytes) = store.connection.query_row(
@@ -171,29 +181,55 @@ impl History {
             "WITH recent AS (
                 SELECT id, at_ms, root, payload FROM events WHERE kind='clean_started'
                 ORDER BY at_ms DESC, id DESC LIMIT ?1
+             ), outcomes AS (
+                SELECT target.id, target.run_id,
+                       json_extract(target.payload, '$.path') AS path,
+                       json_extract(target.payload, '$.outcome.Skipped') AS skipped,
+                       json_extract(target.payload, '$.outcome.Failed') AS failed
+                FROM events target JOIN recent ON recent.id=target.run_id
+                WHERE target.kind='target_finished'
+             ), counts AS (
+                SELECT recent.id, COUNT(outcomes.id) AS logged,
+                       COUNT(*) FILTER (WHERE skipped != 'cancelled') AS skipped,
+                       COUNT(*) FILTER (WHERE failed IS NOT NULL) AS failed,
+                       COUNT(*) FILTER (WHERE skipped = 'cancelled') AS cancelled,
+                       MIN(outcomes.id) FILTER (WHERE skipped != 'cancelled') AS first_skipped,
+                       MIN(outcomes.id) FILTER (WHERE failed IS NOT NULL) AS first_failed
+                FROM recent LEFT JOIN outcomes ON outcomes.run_id=recent.id GROUP BY recent.id
              )
              SELECT recent.at_ms, recent.root,
                     COALESCE(json_array_length(recent.payload, '$.candidates'), 0),
                     MAX(0, COALESCE(json_extract(finish.payload, '$.free_bytes_after')
                                    - json_extract(finish.payload, '$.free_bytes_before'), 0)),
-                    COUNT(*) FILTER (WHERE json_type(target.payload, '$.outcome.Skipped') IS NOT NULL
-                                     AND json_extract(target.payload, '$.outcome.Skipped') != 'cancelled'),
-                    COUNT(*) FILTER (WHERE json_type(target.payload, '$.outcome.Failed') IS NOT NULL),
-                    COUNT(*) FILTER (WHERE json_extract(target.payload, '$.outcome.Skipped')='cancelled')
-                        + CASE WHEN finish.id IS NULL THEN MAX(0, (
-                            SELECT COUNT(*) FROM json_each(recent.payload, '$.candidates') c,
-                                                 json_each(c.value, '$.targets')
-                          ) - COUNT(target.id)) ELSE 0 END
+                    counts.skipped, counts.failed, counts.logged-counts.cancelled,
+                    MAX(counts.logged, COALESCE(json_extract(finish.payload, '$.targets'), (
+                        SELECT COUNT(*) FROM json_each(recent.payload, '$.candidates') c,
+                                             json_each(c.value, '$.targets')
+                    ))),
+                    skipped.path, skipped.skipped, failed.path, failed.failed,
+                    finish.id IS NULL, counts.cancelled
              FROM recent
+             JOIN counts ON counts.id=recent.id
              LEFT JOIN events finish ON finish.run_id=recent.id AND finish.kind='clean_finished'
-             LEFT JOIN events target ON target.run_id=recent.id AND target.kind='target_finished'
-             GROUP BY recent.id ORDER BY recent.at_ms DESC, recent.id DESC",
+             LEFT JOIN outcomes skipped ON skipped.id=counts.first_skipped
+             LEFT JOIN outcomes failed ON failed.id=counts.first_failed
+             ORDER BY recent.at_ms DESC, recent.id DESC",
         )?;
         let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             let root = PathBuf::from(row.get::<_, String>(1)?);
             let drive = root.components().next().map_or_else(String::new, |component| {
                 component.as_os_str().to_string_lossy().into_owned()
             });
+            let target = |path, error| match row.get::<_, Option<String>>(path)? {
+                Some(path) => {
+                    Ok(Some(CleanupTarget { path: PathBuf::from(path), error: row.get(error)? }))
+                }
+                None => Ok::<_, rusqlite::Error>(None),
+            };
+            let finished_targets = row.get::<_, i64>(6)? as usize;
+            let total_targets = row.get::<_, i64>(7)? as usize;
+            let interrupted = row.get::<_, bool>(12)?;
+            let cancelled_targets = row.get::<_, i64>(13)? as usize;
             Ok(Cleanup {
                 started_ms: row.get(0)?,
                 drive,
@@ -201,13 +237,21 @@ impl History {
                 freed_bytes: row.get::<_, i64>(3)? as u64,
                 skipped: row.get::<_, i64>(4)? as usize,
                 failed: row.get::<_, i64>(5)? as usize,
-                stopped: row.get::<_, i64>(6)? as usize,
+                stopped: if interrupted {
+                    total_targets.saturating_sub(finished_targets)
+                } else {
+                    cancelled_targets
+                },
+                first_skipped: target(8, 9)?,
+                first_failed: target(10, 11)?,
+                finished_targets,
+                total_targets,
+                interrupted,
             })
         })?;
         Ok(RecentCleanups { runs: rows.collect::<Result<_, _>>()?, total_freed_bytes, since_ms })
     }
 
-    #[allow(dead_code)] // Called by the decision list.
     pub fn usually_kept_history(&self) -> rusqlite::Result<BTreeMap<KeptGroup, KeptHistory>> {
         let store = self.inner.lock().unwrap();
         let mut runs = store.connection.prepare(
@@ -263,7 +307,6 @@ impl History {
         Ok(groups)
     }
 
-    #[allow(dead_code)] // Called by the decision list.
     pub fn last_failed_or_skipped_under(
         &self,
         folder: &Path,
@@ -484,7 +527,12 @@ mod tests {
                     freed_bytes: 0,
                     skipped: 0,
                     failed: 0,
-                    stopped: 1
+                    stopped: 1,
+                    first_skipped: None,
+                    first_failed: None,
+                    finished_targets: 0,
+                    total_targets: 1,
+                    interrupted: true,
                 },
                 Cleanup {
                     started_ms: run.id.unwrap(),
@@ -493,7 +541,18 @@ mod tests {
                     freed_bytes: 200,
                     skipped: 1,
                     failed: 1,
-                    stopped: 1
+                    stopped: 1,
+                    first_skipped: Some(CleanupTarget {
+                        path: neighbor.targets[0].path.clone(),
+                        error: "locked".into(),
+                    }),
+                    first_failed: Some(CleanupTarget {
+                        path: lost.targets[0].path.clone(),
+                        error: "Access denied".into(),
+                    }),
+                    finished_targets: 3,
+                    total_targets: 4,
+                    interrupted: false,
                 },
             ]
         );

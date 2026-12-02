@@ -41,6 +41,41 @@ pub fn count(value: u64) -> String {
     grouped
 }
 
+pub fn local_date(unix_ms: i64) -> Option<String> {
+    let time = local_time(unix_ms)?;
+    let months =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = months.get(usize::from(time.wMonth).checked_sub(1)?)?;
+    Some(format!("{month} {}", time.wDay))
+}
+
+pub fn local_clock(unix_ms: i64) -> Option<String> {
+    let time = local_time(unix_ms)?;
+    Some(format!("{:02}:{:02}", time.wHour, time.wMinute))
+}
+
+fn local_time(unix_ms: i64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
+    use std::{mem::MaybeUninit, ptr};
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    const UNIX_EPOCH_AS_WINDOWS_MS: i64 = 11_644_473_600_000;
+    let windows_ms = u64::try_from(unix_ms.checked_add(UNIX_EPOCH_AS_WINDOWS_MS)?).ok()?;
+    let ticks = windows_ms.checked_mul(10_000)?;
+    let file_time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc = MaybeUninit::<SYSTEMTIME>::uninit();
+    let mut local = MaybeUninit::<SYSTEMTIME>::uninit();
+    // Both Windows calls initialize their output only on success.
+    unsafe {
+        if FileTimeToSystemTime(&file_time, utc.as_mut_ptr()) == 0
+            || SystemTimeToTzSpecificLocalTime(ptr::null(), utc.as_ptr(), local.as_mut_ptr()) == 0
+        {
+            return None;
+        }
+        Some(local.assume_init())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

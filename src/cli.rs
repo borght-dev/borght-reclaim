@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -28,8 +29,8 @@ USAGE
 OPTIONS
   --full                             walk every folder instead of replaying the change journal
   --screenshot FILE                  (window) save a PNG once the scan is shown, then exit
-  --click X,Y                        (window) click that point once a scan is shown; with
-                                     --screenshot the picture shows what the click led to
+  --click X,Y                        (window) click that point after analysis. Repeat to click
+                                     more than once, in order, before taking a screenshot
   --include-review                   (clean) also remove build output, dependencies and caches
                                      rated \"review\"; worktrees and large files stay manual
 
@@ -43,7 +44,7 @@ struct Arguments {
     include_review: bool,
     top: usize,
     screenshot: Option<PathBuf>,
-    click: Option<[f32; 2]>,
+    clicks: VecDeque<[f32; 2]>,
     export: Option<PathBuf>,
     full_scan: bool,
 }
@@ -66,7 +67,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
         include_review: false,
         top: 25,
         screenshot: None,
-        click: None,
+        clicks: VecDeque::new(),
         export: None,
         full_scan: false,
     };
@@ -91,7 +92,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, String> {
                 parsed.screenshot = Some(PathBuf::from(file));
             }
             "--click" => {
-                parsed.click = Some(parse_point(remaining.next().ok_or("--click needs X,Y")?)?);
+                parsed.clicks.push_back(parse_point(remaining.next().ok_or("--click needs X,Y")?)?);
             }
             "--export" => {
                 let file = remaining.next().ok_or("--export needs a file path")?;
@@ -139,7 +140,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
         }
         "clean" => clean_command(&root, &config, &arguments)?,
         _ => {
-            let script = gui::Script { screenshot: arguments.screenshot, click: arguments.click };
+            let script = gui::Script { screenshot: arguments.screenshot, clicks: arguments.clicks };
             gui::run(config, root, script)?
         }
     }

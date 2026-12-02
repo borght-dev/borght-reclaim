@@ -18,6 +18,14 @@ pub const REVIEW: Color32 = Color32::from_rgb(0xe3, 0xa5, 0x3a);
 pub const BLOCKED: Color32 = Color32::from_rgb(0xc9, 0x60, 0x5a);
 pub const DANGER: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
 pub const USED: Color32 = Color32::from_rgb(0x4a, 0x57, 0x69);
+pub const SOFT_TEXT: Color32 = Color32::from_rgb(0xc3, 0xca, 0xd4);
+pub const SOFT_RED: Color32 = Color32::from_rgb(0xe8, 0x83, 0x7c);
+pub const SOFT_BLUE: Color32 = Color32::from_rgb(0x8d, 0xbb, 0xff);
+pub const MERGED_FILL: Color32 = Color32::from_rgb(0x17, 0x3a, 0x24);
+pub const MERGED_TEXT: Color32 = Color32::from_rgb(0x5f, 0xe0, 0x8a);
+pub const SELECTED_FILL: Color32 = Color32::from_rgb(0x1a, 0x2b, 0x45);
+pub const CONFIRM_FILL: Color32 = Color32::from_rgb(0x22, 0x14, 0x14);
+pub const DESTRUCTIVE_FILL: Color32 = Color32::from_rgb(0x3a, 0x1c, 0x1a);
 
 pub const ROW_HEIGHT: f32 = 22.0;
 
