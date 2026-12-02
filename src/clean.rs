@@ -591,6 +591,7 @@ mod tests {
             folder: "checkout".into(),
             ignored_local_files: state.ignored_local_files,
             status_entries,
+            thread: None,
         });
         item.action = Action::RemoveWorktreeWithChanges {
             repository: repository.clone(),

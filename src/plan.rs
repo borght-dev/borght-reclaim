@@ -11,6 +11,7 @@ use crate::git::{
     self, Change, MergedPullRequests, Safekeeping, StatusEntry, WorkspaceLink, WorktreeState,
 };
 use crate::scan::{NodeId, Tree, ROOT};
+use crate::t3;
 use crate::territory::{self, Territory};
 
 pub const TRASH_MARKER: &str = ".reclaim-trash-";
@@ -243,6 +244,9 @@ pub struct WorktreeDetails {
     /// Ephemeral confirmation data. A half-removed checkout can have tens of thousands of entries.
     #[serde(skip)]
     pub status_entries: Vec<StatusEntry>,
+    /// The T3 Code thread that worked in this worktree, when T3 Code made it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<t3::Thread>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -957,7 +961,16 @@ impl Builder<'_> {
         workspaces: &[Workspace],
         activities: &[WorkspaceActivity],
     ) -> Vec<Candidate> {
-        self.worktree_candidates_with(workspaces, activities, git::merged_pull_requests)
+        let mut candidates =
+            self.worktree_candidates_with(workspaces, activities, git::merged_pull_requests);
+        let worktrees: Vec<PathBuf> = candidates
+            .iter()
+            .filter(|candidate| candidate.worktree.is_some())
+            .filter_map(|candidate| candidate.occupancy_root.clone())
+            .collect();
+        let worktrees: Vec<&Path> = worktrees.iter().map(PathBuf::as_path).collect();
+        attach_threads(&mut candidates, &t3::threads_for(&worktrees));
+        candidates
     }
 
     fn worktree_candidates_with(
@@ -1057,6 +1070,7 @@ impl Builder<'_> {
                     folder: PathBuf::from(&folder),
                     ignored_local_files: Vec::new(),
                     status_entries: Vec::new(),
+                    thread: None,
                 }),
                 title: folder,
                 detail: "linked worktree".to_string(),
@@ -1148,6 +1162,7 @@ impl Builder<'_> {
                 ignored_local_files: state
                     .map_or_else(Vec::new, |state| state.ignored_local_files.clone()),
                 status_entries: state.map_or_else(Vec::new, WorktreeState::confirmed_entries),
+                thread: None,
             }),
             title: folder,
             detail: branch.map_or("detached HEAD".to_string(), |branch| format!("branch {branch}")),
@@ -1596,6 +1611,19 @@ fn worktree_offer(
 
 /// A stray file is one untracked file or folder; several untracked entries are treated as
 /// work, like the plan documents a worktree collects.
+/// Names each worktree's T3 Code thread. A worktree whose thread is still open may still be
+/// needed by it, so it is never ticked by default.
+fn attach_threads(candidates: &mut [Candidate], threads: &HashMap<PathBuf, t3::Thread>) {
+    for candidate in candidates {
+        let Some(root) = &candidate.occupancy_root else { continue };
+        let Some(details) = &mut candidate.worktree else { continue };
+        details.thread = threads.get(root).cloned();
+        if details.thread.as_ref().is_some_and(|thread| thread.open) {
+            candidate.ticked = false;
+        }
+    }
+}
+
 pub(crate) fn stuck_kind(state: &WorktreeState) -> Stuck {
     let entries = &state.status_entries;
     if entries.iter().any(|entry| entry.change == Change::Modified) {
@@ -1750,6 +1778,51 @@ mod tests {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const HOUR: u64 = 3600;
     const DAY: u64 = 24 * HOUR;
+
+    #[test]
+    fn a_worktree_whose_t3_thread_is_open_is_left_unticked() {
+        let worktree = |folder: &str| Candidate {
+            kind: Kind::Worktree,
+            safety: Safety::Review,
+            section: Section::Ready,
+            ticked: true,
+            worktree: Some(WorktreeDetails {
+                branch: Some("feature".into()),
+                proof: Some(Proof::Pushed),
+                idle_seconds: 20 * SECONDS_PER_HOUR,
+                repository: "FSP-Horizon".into(),
+                folder: folder.into(),
+                ignored_local_files: Vec::new(),
+                status_entries: Vec::new(),
+                thread: None,
+            }),
+            title: folder.into(),
+            detail: String::new(),
+            reason: "idle 20h, nothing uncommitted, everything pushed".into(),
+            location: ROOT,
+            size: 0,
+            frees: 0,
+            action: Action::Unavailable,
+            targets: Vec::new(),
+            occupancy_root: Some(PathBuf::from(format!(r"D:\worktrees\{folder}"))),
+        };
+        let mut candidates = [worktree("open"), worktree("settled"), worktree("unknown")];
+        let thread = |title: &str, open| t3::Thread { id: title.into(), title: title.into(), open };
+        let threads = HashMap::from([
+            (PathBuf::from(r"D:\worktrees\open"), thread("Observability", true)),
+            (PathBuf::from(r"D:\worktrees\settled"), thread("QICS hours", false)),
+        ]);
+
+        attach_threads(&mut candidates, &threads);
+
+        let [open, settled, unknown] = &candidates;
+        assert!(!open.ticked);
+        assert_eq!(open.worktree.as_ref().unwrap().thread, Some(thread("Observability", true)));
+        assert!(settled.ticked);
+        assert_eq!(settled.worktree.as_ref().unwrap().thread, Some(thread("QICS hours", false)));
+        assert!(unknown.ticked);
+        assert_eq!(unknown.worktree.as_ref().unwrap().thread, None);
+    }
 
     #[test]
     fn worktree_sections_and_default_ticks_follow_proof_and_idle_time() {
